@@ -6,6 +6,7 @@ Automated control of bathroom exhaust fans (Ruck EC motors) based on CO2 levels,
 
 - Python 3.12+
 - [uv](https://docs.astral.sh/uv/) package manager
+- [just](https://just.systems/) command runner
 - Tuya CO2 sensors (local API — device ID + local key from [iot.tuya.com](https://iot.tuya.com))
 - Shelly 2PM Gen4 devices controlling the Ruck fans
 - Shelly H&T Gen3 sensors for humidity (optional)
@@ -14,20 +15,20 @@ Automated control of bathroom exhaust fans (Ruck EC motors) based on CO2 levels,
 
 ```bash
 # Install dependencies
-make dev
+just dev
 
 # Copy and edit config
 cp config.example.toml config.toml
 # Edit config.toml with your device IPs, Tuya keys, etc.
 
 # Run tests
-make test
+just test
 
 # Run locally
 uv run home-ventilation --config config.toml
 
 # Deploy as systemd user service on target machine
-make deploy
+just deploy
 ```
 
 ## Status File
@@ -243,18 +244,18 @@ For apartments without a server, the [`firmware/`](firmware/) directory contains
 pip install platformio
 
 # Create config from TOML (or copy and edit the example)
-make firmware-config FAN=shower
+just firmware-config shower
 # Edit firmware/data/config.json — set wifi_ssid, wifi_password
 
 # Build and flash firmware + config
-make firmware-upload
-make firmware-uploadfs
+just firmware-upload
+just firmware-uploadfs
 
 # Monitor serial output
-make firmware-monitor
+just firmware-monitor
 
 # Develop the web UI with mock data
-make firmware-dev  # opens http://localhost:3000
+just firmware-dev  # opens http://localhost:3000
 ```
 
 ### Configuration
@@ -285,11 +286,11 @@ Use `scripts/toml2json.py` to convert an existing TOML config for a single fan.
 
 ## Deployment
 
-The daemon runs as a user systemd service. `make deploy` installs the systemd unit (templated with the repo path) — config stays in the repo directory.
+The daemon runs as a user systemd service. `just deploy` installs the systemd unit (templated with the repo path) — config stays in the repo directory.
 
 ```bash
-make deploy   # install and start
-make status   # check status
-make logs     # follow logs
-make restart  # restart after config change
+just deploy   # install and start
+just status   # check status
+just logs     # follow logs
+just restart  # restart after config change
 ```

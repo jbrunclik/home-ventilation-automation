@@ -76,21 +76,21 @@ Hysteresis: thresholds 2–3 have a dead band (`co2_hysteresis`, `humidity_hyste
 ## Commands
 
 ```bash
-make dev               # install all deps (uv sync)
-make lint              # ruff check + format check
-make format            # ruff format + auto-fix
-make test              # pytest
-make deploy            # install systemd unit, enable service
-make logs              # follow journald logs
-make status            # systemctl status
-make restart           # systemctl restart
-make firmware-build    # build ESP32 firmware
-make firmware-upload   # build and flash firmware via USB
-make firmware-monitor  # open serial monitor (115200 baud)
-make firmware-config   # generate firmware config from config.toml
-make firmware-uploadfs # upload LittleFS filesystem (config) to M5Stack
-make firmware-dev      # run web UI dev server with mock data
-make firmware-clean    # clean PlatformIO build artifacts
+just dev               # install all deps (uv sync)
+just lint              # ruff check + format check
+just format            # ruff format + auto-fix
+just test              # pytest
+just deploy            # install systemd unit, enable service
+just logs              # follow journald logs
+just status            # systemctl status
+just restart           # systemctl restart
+just firmware-build    # build ESP32 firmware
+just firmware-upload   # build and flash firmware via USB
+just firmware-monitor  # open serial monitor (115200 baud)
+just firmware-config   # generate firmware config from config.toml (optional fan name arg)
+just firmware-uploadfs # upload LittleFS filesystem (config) to M5Stack
+just firmware-dev      # run web UI dev server with mock data
+just firmware-clean    # clean PlatformIO build artifacts
 ```
 
 ## Module Map
@@ -132,5 +132,5 @@ make firmware-clean    # clean PlatformIO build artifacts
 - Shelly webhook URL template variables use `${token}` syntax (e.g. `${ev.rh}` for humidity). `$variable` shorthand (e.g. `$humidity`) does NOT work — it gets sent literally
 - Firmware `FanSpeed` enum uses `SPEED_OFF`, `SPEED_LOW`, `SPEED_HIGH` — Arduino defines `LOW`/`HIGH` as macros, so bare names cause compilation errors
 - Web UI lives in `firmware/web/index.html` (single source of truth) — `scripts/embed_html.py` auto-generates `src/html_page.h` at build time. Never edit the embedded HTML in C++ directly.
-- Use `make firmware-dev` to develop the web UI with mock data (port 3000); changes are picked up on firmware build automatically
+- Use `just firmware-dev` to develop the web UI with mock data (port 3000); changes are picked up on firmware build automatically
 - Display uses `M5Canvas` sprite for flicker-free rendering — compose full frame off-screen, then `pushSprite()` once
