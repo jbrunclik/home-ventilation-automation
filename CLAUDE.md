@@ -9,6 +9,13 @@ Automated control of bathroom exhaust fans (Ruck EC motors) based on CO2 levels,
 - **Fan control**: Shelly 2PM Gen4 HTTP API (Gen2+ RPC, cover mode: `/rpc/Cover.Open`, `/rpc/Cover.Close`, `/rpc/Cover.Stop`)
 - **Switch input**: Shelly 2PM webhook push (`/webhook/shelly?input_id=N&state=on|off`) — 4 actions per device (input × toggle_on/off, no variable substitution)
 - **Config**: `config.toml` (thresholds, IPs, Tuya device keys)
+- **Webhook allowlist**: switch events are accepted only from a configured `shelly_host`,
+  humidity only from a configured `humidity_sensor_ips` entry (exact IP match, 403 otherwise).
+  Humidity outside 0–100 or non-numeric → 400. A busy webhook port is logged and the daemon
+  keeps running on CO2 + schedule (switch state is then not seeded, so it reads as off)
+- **Device hardening** (every daemon start, fan Shellys and any awake H&T): Wi-Fi AP, BLE RPC,
+  cloud and Matter off — writes only what differs, skips components the device lacks. **The
+  daemon never reboots a Shelly**: a `restart_required` is logged; the reboot is your call
 
 ### Event-driven loop (three timing layers)
 | Layer | Interval | Purpose |
@@ -127,6 +134,7 @@ just firmware-clean    # clean PlatformIO build artifacts
 - Ruff for linting/formatting, line-length 99
 - Tests focus on `fan.py` decision logic
 - When changing config options: update `config.example.toml`, `CLAUDE.md`, and decision priority list
+- Shelly scripts must be ASCII-only (`Script.PutCode` rejects escaped non-ASCII)
 - Shelly cover input isolation: use `in_mode: "detached"` + `in_locked: true` in **separate** `Cover.SetConfig` calls (firmware ignores `in_locked` when sent with `in_mode`)
 - Wall toggle switches require Shelly input type `"switch"` (not `"button"`) to generate `"toggle"` events
 - Shelly webhook URL template variables use `${token}` syntax (e.g. `${ev.rh}` for humidity). `$variable` shorthand (e.g. `$humidity`) does NOT work — it gets sent literally
