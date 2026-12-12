@@ -67,7 +67,13 @@ async def run(config: Config) -> None:
         stale_after_seconds=SENSOR_STALE_MULTIPLIER * config.poll_interval_seconds,
         frozen_after_seconds=config.frozen_stale_seconds,
     )
-    webhook_app = create_webhook_app(sensor_cache, switch_store, reevaluate)
+    webhook_app = create_webhook_app(
+        sensor_cache,
+        switch_store,
+        reevaluate,
+        switch_hosts={fan.shelly_host for fan in config.fans if fan.shelly_host},
+        humidity_hosts={ip for fan in config.fans for ip in fan.humidity_sensor_ips},
+    )
     webhook_runner = await start_webhook_server(webhook_app, config.webhook_port)
 
     # Per-fan state
@@ -92,13 +98,17 @@ async def run(config: Config) -> None:
                 config.webhook_host,
                 config.webhook_port,
             )
-            try:
-                initial_switches = await get_switch_inputs(shelly_client, fan_cfg.shelly_host)
-                switch_store[fan_cfg.shelly_host] = initial_switches
-                logger.info("[%s] Seeded switch state: %s", fan_cfg.name, initial_switches)
-            except Exception:
-                logger.exception("[%s] Failed to seed switch state", fan_cfg.name)
+            if webhook_runner is None:
+                # No webhooks to report the release: a seeded ON would hold HIGH for good.
                 switch_store[fan_cfg.shelly_host] = {}
+            else:
+                try:
+                    initial_switches = await get_switch_inputs(shelly_client, fan_cfg.shelly_host)
+                    switch_store[fan_cfg.shelly_host] = initial_switches
+                    logger.info("[%s] Seeded switch state: %s", fan_cfg.name, initial_switches)
+                except Exception:
+                    logger.exception("[%s] Failed to seed switch state", fan_cfg.name)
+                    switch_store[fan_cfg.shelly_host] = {}
         for sensor_ip in fan_cfg.humidity_sensor_ips:
             await configure_humidity_sensor(
                 shelly_client, sensor_ip, config.webhook_host, config.webhook_port
@@ -241,7 +251,8 @@ async def run(config: Config) -> None:
         for sig in (signal.SIGTERM, signal.SIGINT):
             loop.remove_signal_handler(sig)
 
-        await webhook_runner.cleanup()
+        if webhook_runner is not None:
+            await webhook_runner.cleanup()
         await shelly_client.aclose()
 
         # Turn off all fans on shutdown (with timeout)

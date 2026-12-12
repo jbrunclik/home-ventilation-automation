@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import math
 
 from aiohttp import web
 from aiohttp.abc import AbstractAccessLogger
@@ -41,8 +42,25 @@ async def _handle_shelly_webhook(request: web.Request) -> web.Response:
     hum = request.query.get("hum")
     input_id_raw = request.query.get("input_id")
 
+    # Only configured devices may report: any other LAN host could otherwise fake a wall
+    # switch or a humidity reading and hold a fan on HIGH.
+    if hum is not None and src_ip not in request.app["humidity_hosts"]:
+        logger.warning("Webhook: humidity from %s rejected: not a configured H&T sensor", src_ip)
+        return web.Response(status=403, text="not a configured humidity sensor\n")
+    if hum is None and input_id_raw is not None and src_ip not in request.app["switch_hosts"]:
+        logger.warning(
+            "Webhook: switch input from %s rejected: not a configured fan Shelly", src_ip
+        )
+        return web.Response(status=403, text="not a configured fan Shelly\n")
+
     if hum is not None:
-        humidity = float(hum)
+        try:
+            humidity = float(hum)
+        except ValueError:
+            humidity = math.nan
+        if not 0.0 <= humidity <= 100.0:  # also rejects nan
+            logger.warning("Webhook: %s invalid humidity %r", src_ip, hum)
+            return web.Response(status=400, text="invalid humidity\n")
         sensor_cache.update(src_ip, humidity)
         logger.debug("Webhook: %s humidity=%.1f%%", src_ip, humidity)
         reevaluate.set()
@@ -75,8 +93,13 @@ def create_webhook_app(
     sensor_cache: SensorCache,
     switch_store: dict[str, dict[int, bool]],
     reevaluate: asyncio.Event,
+    switch_hosts: set[str],
+    humidity_hosts: set[str],
 ) -> web.Application:
+    """switch_hosts / humidity_hosts: the IPs allowed to report each kind of event."""
     app = web.Application()
+    app["switch_hosts"] = frozenset(switch_hosts)
+    app["humidity_hosts"] = frozenset(humidity_hosts)
     app["sensor_cache"] = sensor_cache
     app["switch_store"] = switch_store
     app["reevaluate"] = reevaluate
@@ -84,9 +107,17 @@ def create_webhook_app(
     return app
 
 
-async def start_webhook_server(app: web.Application, port: int) -> web.AppRunner:
+async def start_webhook_server(app: web.Application, port: int) -> web.AppRunner | None:
+    """None if the port can't be bound: CO2 control and the schedule go on without the
+    wall switches and humidity, rather than the whole daemon stopping."""
     runner = web.AppRunner(app, access_log_class=_AccessLogger)
     await runner.setup()
-    site = web.TCPSite(runner, "0.0.0.0", port)
-    await site.start()
+    try:
+        await web.TCPSite(runner, "0.0.0.0", port).start()
+    except OSError as e:
+        logger.error(
+            "Webhook server can't listen on port %d: %s (no wall switches or humidity)", port, e
+        )
+        await runner.cleanup()
+        return None
     return runner
