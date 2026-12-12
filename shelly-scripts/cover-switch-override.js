@@ -1,25 +1,25 @@
 // Shelly 2PM Fan Controller (cover mode)
 //
-// Standalone script running on the Shelly — no external server required.
-// Mirrors the Python daemon's architecture: cached state → pure decision
-// logic → actuation. Adding new inputs (CO2, humidity) means:
+// Standalone script running on the Shelly - no external server required.
+// Mirrors the Python daemon's architecture: cached state -> pure decision
+// logic -> actuation. Adding new inputs (CO2, humidity) means:
 //   1. Add a poller that updates cached state
 //   2. Add a rule in desiredSpeed()
 //   3. Call evaluate() after updating state
 //
 // Fan speed via cover mode:
-//   OFF  → Cover.Stop  (both relays off)
-//   LOW  → Cover.Open  (relay 0)
-//   HIGH → Cover.Close (relay 1)
+//   OFF  -> Cover.Stop  (both relays off)
+//   LOW  -> Cover.Open  (relay 0)
+//   HIGH -> Cover.Close (relay 1)
 //
-// Decision priority (highest → lowest):
-//   1. Manual switch override → HIGH for OVERRIDE_MINUTES
+// Decision priority (highest -> lowest):
+//   1. Manual switch override -> HIGH for OVERRIDE_MINUTES
 //   2. (Future: humidity)
 //   3. (Future: CO2)
-//   4. Time-based schedule → LOW
+//   4. Time-based schedule -> LOW
 //   5. Off
 //
-// Setup: Shelly web UI → Scripts → add this script, enable "Run on startup".
+// Setup: Shelly web UI -> Scripts -> add this script, enable "Run on startup".
 //        Set both inputs to type "switch" if using wall toggle switches.
 
 // --- Configuration ---
@@ -45,7 +45,7 @@ let overrideTimer = null;
 let refreshTimer = null;
 
 // Detach inputs so only this script controls the cover.
-// in_locked is set separately — firmware ignores it when sent with in_mode.
+// in_locked is set separately - firmware ignores it when sent with in_mode.
 Shelly.call("Cover.SetConfig", {
   id: 0,
   config: { maxtime_open: 300, maxtime_close: 300, in_mode: "detached" },
@@ -53,7 +53,7 @@ Shelly.call("Cover.SetConfig", {
 Shelly.call("Cover.SetConfig", { id: 0, config: { in_locked: true } });
 
 // ---------------------------------------------------------------------------
-// Decision logic (pure — no I/O, no side effects)
+// Decision logic (pure - no I/O, no side effects)
 // ---------------------------------------------------------------------------
 
 function desiredSpeed() {
@@ -67,7 +67,7 @@ function desiredSpeed() {
 }
 
 // ---------------------------------------------------------------------------
-// Actuation — applies desired speed, skips if already there
+// Actuation - applies desired speed, skips if already there
 // ---------------------------------------------------------------------------
 
 let SPEED_CMD = { off: "Cover.Stop", low: "Cover.Open", high: "Cover.Close" };
@@ -93,7 +93,7 @@ function applySpeed(speed) {
   }
 }
 
-// Central evaluation — call after any state change
+// Central evaluation - call after any state change
 function evaluate() {
   applySpeed(desiredSpeed());
 }
@@ -113,7 +113,9 @@ function startOverride() {
   evaluate();
 }
 
+// An event without info would throw here, and an uncaught throw stops the script.
 Shelly.addEventHandler(function (ev) {
+  if (!ev || !ev.info) return;
   if (
     ev.component === "input:" + JSON.stringify(INPUT_ID) &&
     ev.info.event === "toggle"
@@ -123,7 +125,7 @@ Shelly.addEventHandler(function (ev) {
 });
 
 // ---------------------------------------------------------------------------
-// Schedule poller — updates scheduleActive, then re-evaluates
+// Schedule poller - updates scheduleActive, then re-evaluates
 // ---------------------------------------------------------------------------
 
 function updateSchedule() {
