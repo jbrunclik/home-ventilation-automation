@@ -280,3 +280,15 @@ class TestHarden:
         async with client:
             with pytest.raises(httpx.HTTPStatusError):
                 await _harden(client, HOST)
+
+
+class TestFailureLogging:
+    @pytest.mark.parametrize("command", [set_fan_speed, refresh_fan_speed])
+    async def test_command_failure_is_left_to_the_caller(self, command, caplog):
+        """The daemon logs an outage once; a traceback here per retry floods the journal."""
+        client, _ = _client(lambda r: httpx.Response(503))
+        async with client:
+            with pytest.raises(httpx.HTTPStatusError):
+                await command(client, HOST, FanSpeed.LOW)
+
+        assert caplog.records == []

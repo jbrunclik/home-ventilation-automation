@@ -71,16 +71,13 @@ async def set_fan_speed(client: httpx.AsyncClient, host: str, speed: FanSpeed) -
         resp = await client.get(f"http://{host}/rpc/{m}", params={"id": 0}, timeout=5.0)
         resp.raise_for_status()
 
-    try:
-        # Stop first — cover can't switch directly between Open and Close.
-        # Brief delay needed for the device to complete the stop transition.
-        await _rpc("Cover.Stop")
-        if speed != FanSpeed.OFF:
-            await asyncio.sleep(0.5)
-            await _rpc(method)
-    except Exception:
-        logger.exception("Failed to set %s on %s", speed.value, host)
-        raise
+    # Stop first — cover can't switch directly between Open and Close.
+    # Brief delay needed for the device to complete the stop transition.
+    # Failures propagate unlogged: the caller logs an outage once, not per retry.
+    await _rpc("Cover.Stop")
+    if speed != FanSpeed.OFF:
+        await asyncio.sleep(0.5)
+        await _rpc(method)
 
     logger.debug("Set fan speed to %s on %s", speed.value, host)
 
@@ -98,12 +95,8 @@ async def refresh_fan_speed(client: httpx.AsyncClient, host: str, speed: FanSpee
         FanSpeed.HIGH: "Cover.Close",
     }
     method = rpc_method[speed]
-    try:
-        resp = await client.get(f"http://{host}/rpc/{method}", params={"id": 0}, timeout=5.0)
-        resp.raise_for_status()
-    except Exception:
-        logger.exception("Failed to refresh %s on %s", speed.value, host)
-        raise
+    resp = await client.get(f"http://{host}/rpc/{method}", params={"id": 0}, timeout=5.0)
+    resp.raise_for_status()
     logger.debug("Refreshed fan speed %s on %s", speed.value, host)
 
 
