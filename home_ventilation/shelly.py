@@ -120,11 +120,56 @@ async def configure_shelly_device(
     doesn't block the rest.
     """
     try:
+        await _harden(client, host)
         await _configure_cover(client, host)
         await _configure_inputs(client, host)
         await _configure_webhooks(client, host, switch_inputs, webhook_host, webhook_port)
     except Exception:
         logger.exception("Failed to configure Shelly device %s", host)
+
+
+def _get(config: dict, path: tuple[str, ...]):
+    for key in path:
+        if not isinstance(config, dict) or key not in config:
+            return None
+        config = config[key]
+    return config
+
+
+def _hardening(config: dict) -> list[tuple[tuple[str, ...], str, dict]]:
+    """(config path that must be False, method, params) for each side door to close.
+
+    The fan Shellys are LAN-only: an open access point or a cloud/Matter/BLE controller
+    could switch the device out of cover mode, which burns out the motor (see CLAUDE.md).
+    """
+    settings = [
+        (("wifi", "ap", "enable"), "WiFi.SetConfig", {"config": {"ap": {"enable": False}}}),
+        (("ble", "rpc", "enable"), "BLE.SetConfig", {"config": {"rpc": {"enable": False}}}),
+        (("cloud", "enable"), "Cloud.SetConfig", {"config": {"enable": False}}),
+        (("matter", "enable"), "Matter.SetConfig", {"config": {"enable": False}}),
+    ]
+    # A device without the component (no Matter on Gen3, say) has nothing to close.
+    return [s for s in settings if s[0][0] in config]
+
+
+async def _harden(client: httpx.AsyncClient, host: str) -> None:
+    """Turn off AP, BLE RPC, cloud and Matter; write only what differs.
+
+    Never reboots: a setting that needs a restart is logged, the reboot is the user's call.
+    """
+    resp = await client.get(f"http://{host}/rpc/Shelly.GetConfig", timeout=5.0)
+    resp.raise_for_status()
+    config = resp.json()
+    for path, method, params in _hardening(config):
+        if _get(config, path) is False:
+            continue
+        resp = await client.post(f"http://{host}/rpc/{method}", json=params, timeout=5.0)
+        resp.raise_for_status()
+        setting = ".".join(path)
+        if resp.json().get("restart_required"):
+            logger.warning("Turned off %s on %s — takes effect after a reboot", setting, host)
+        else:
+            logger.info("Turned off %s on %s", setting, host)
 
 
 async def _configure_cover(client: httpx.AsyncClient, host: str, maxtime: float = 300.0) -> None:
@@ -271,6 +316,8 @@ async def configure_humidity_sensor(
         return
 
     try:
+        await _harden(client, host)
+
         # Humidity report threshold
         resp = await client.get(
             f"http://{host}/rpc/Humidity.GetConfig", params={"id": 0}, timeout=5.0

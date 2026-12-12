@@ -5,11 +5,14 @@ sequencing assertions here are safety invariants, not style preferences — see
 the motor-burnout warning in CLAUDE.md.
 """
 
+import json
+
 import httpx
 import pytest
 
 from home_ventilation.models import FanSpeed
 from home_ventilation.shelly import (
+    _harden,
     get_cover_status,
     get_switch_inputs,
     refresh_fan_speed,
@@ -197,3 +200,83 @@ class TestGetSwitchInputs:
         client, _ = _client(lambda r: httpx.Response(500))
         async with client:
             assert await get_switch_inputs(client, HOST) == {}
+
+
+def _device(config, restart_required=False):
+    """Serve Shelly.GetConfig; acknowledge every SetConfig."""
+
+    def handler(request):
+        if request.url.path == "/rpc/Shelly.GetConfig":
+            return httpx.Response(200, json=config)
+        return httpx.Response(200, json={"restart_required": restart_required})
+
+    return handler
+
+
+HARDENED = {
+    "wifi": {"ap": {"enable": False}},
+    "ble": {"enable": False, "rpc": {"enable": False}},
+    "cloud": {"enable": False},
+    "matter": {"enable": False},
+}
+
+
+class TestHarden:
+    async def test_hardened_device_gets_no_writes(self):
+        client, calls = _client(_device(HARDENED))
+        async with client:
+            await _harden(client, HOST)
+
+        assert _paths(calls) == ["/rpc/Shelly.GetConfig"]
+
+    async def test_turns_off_every_open_side_door(self):
+        config = {
+            "wifi": {"ap": {"enable": True}},
+            "ble": {"enable": True, "rpc": {"enable": True}},
+            "cloud": {"enable": True},
+            "matter": {"enable": True},
+        }
+        client, calls = _client(_device(config))
+        async with client:
+            await _harden(client, HOST)
+
+        writes = {c.url.path: json.loads(c.content) for c in calls[1:]}
+        assert writes == {
+            "/rpc/WiFi.SetConfig": {"config": {"ap": {"enable": False}}},
+            "/rpc/BLE.SetConfig": {"config": {"rpc": {"enable": False}}},
+            "/rpc/Cloud.SetConfig": {"config": {"enable": False}},
+            "/rpc/Matter.SetConfig": {"config": {"enable": False}},
+        }
+
+    async def test_writes_only_what_differs(self):
+        """The live fan Shellys: everything off except Matter."""
+        config = {**HARDENED, "matter": {"enable": True}}
+        client, calls = _client(_device(config))
+        async with client:
+            await _harden(client, HOST)
+
+        assert _paths(calls) == ["/rpc/Shelly.GetConfig", "/rpc/Matter.SetConfig"]
+
+    async def test_absent_component_is_skipped(self):
+        """A device without Matter (H&T Gen3) has no Matter.SetConfig to call."""
+        config = {k: v for k, v in HARDENED.items() if k != "matter"}
+        config["cloud"] = {"enable": True}
+        client, calls = _client(_device(config))
+        async with client:
+            await _harden(client, HOST)
+
+        assert _paths(calls) == ["/rpc/Shelly.GetConfig", "/rpc/Cloud.SetConfig"]
+
+    async def test_never_reboots(self):
+        config = {**HARDENED, "matter": {"enable": True}}
+        client, calls = _client(_device(config, restart_required=True))
+        async with client:
+            await _harden(client, HOST)
+
+        assert "/rpc/Shelly.Reboot" not in _paths(calls)
+
+    async def test_failed_read_propagates(self):
+        client, _ = _client(lambda r: httpx.Response(500))
+        async with client:
+            with pytest.raises(httpx.HTTPStatusError):
+                await _harden(client, HOST)
