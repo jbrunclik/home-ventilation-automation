@@ -71,3 +71,46 @@ def test_unreachable_sensor_fails_fast():
 
     assert reading is None
     assert time.monotonic() - start < 3
+
+
+class _FakeDevice:
+    def __init__(self, result):
+        self.result = result
+        self.calls = []
+
+    def set_value(self, dp, value):
+        self.calls.append((dp, value))
+        return self.result
+
+
+def test_unreachable_sensor_is_not_reported_as_configured(monkeypatch, caplog):
+    """tinytuya returns {"Error": ...} rather than raising; "Configured" was logged anyway."""
+    import logging
+
+    from home_ventilation import tuya
+
+    device = _FakeDevice({"Error": "Network Error: Unable to Connect", "Err": "901"})
+    monkeypatch.setattr(tuya, "_connect", lambda *a: device)
+
+    with caplog.at_level(logging.INFO, logger="home_ventilation.tuya"):
+        tuya._configure_sync("dev1", "10.0.0.81", "k")
+
+    messages = [r.getMessage() for r in caplog.records]
+    assert not any("Configured Tuya sensor" in m for m in messages)
+    assert any("Unable to Connect" in m for m in messages)
+    assert len(device.calls) == 1  # no point sending the rest to a dead device
+
+
+def test_reachable_sensor_is_configured(monkeypatch, caplog):
+    import logging
+
+    from home_ventilation import tuya
+
+    device = _FakeDevice({"dps": {}})
+    monkeypatch.setattr(tuya, "_connect", lambda *a: device)
+
+    with caplog.at_level(logging.INFO, logger="home_ventilation.tuya"):
+        tuya._configure_sync("dev1", "10.0.0.61", "k")
+
+    assert len(device.calls) == 3
+    assert any("Configured Tuya sensor" in r.getMessage() for r in caplog.records)

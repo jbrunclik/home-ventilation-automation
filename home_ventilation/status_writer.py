@@ -2,7 +2,7 @@ import json
 import logging
 import os
 import tempfile
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from home_ventilation.config import FanConfig
@@ -71,6 +71,11 @@ def write_status(
         entry: dict = {"label": fan_cfg.label, "speed": speed}
         if state and state.reason:
             entry["reason"] = state.reason  # why it runs: co2, humidity, min_run, ...
+        if state and state.speed_since is not None:
+            entry["speed_since"] = state.speed_since.astimezone(UTC).isoformat()
+        if state:
+            # Short-cycling shows up here: OFF -> running starts in the last 24 h
+            entry["starts_24h"] = sum(1 for t in state.starts if now - t < timedelta(hours=24))
         humidity = _fan_humidity(fan_cfg, sensor_cache, now)
         if humidity is not None:
             value, updated_at, is_stale = humidity

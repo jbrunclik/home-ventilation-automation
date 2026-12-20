@@ -79,7 +79,8 @@ Hysteresis: thresholds 2–3 have a dead band (`co2_hysteresis`, `humidity_hyste
   unreachable (4 poll intervals) or frozen (`frozen_stale_seconds`). A response
   with other values but no CO2 keeps the last CO2 without refreshing it — the
   "fan stops for 30 s with CO2=[None]" bug.
-- Each fan carries `reason` (why it runs at `speed`).
+- Each fan carries `reason` (why it runs at `speed`), `speed_since` and `starts_24h`
+  (OFF → running starts in the last 24 h; reset on daemon restart).
 - **Every configured sensor is always emitted**, even with no data, so a dead
   sensor is distinguishable from one that was never configured.
 - An absent value key means "no reading". A value is never emitted as `0` to

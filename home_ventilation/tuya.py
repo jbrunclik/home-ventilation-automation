@@ -113,10 +113,15 @@ async def poll_tuya_sensor(device_id: str, ip: str, local_key: str) -> TuyaSenso
 def _configure_sync(device_id: str, ip: str, local_key: str) -> None:
     d = _connect(device_id, ip, local_key)
 
-    # Disable alarm sound/LED, keep display always on
-    d.set_value(DP_ALARM_SWITCH, False)
-    d.set_value(DP_ALARM_BRIGHT, 0)
-    d.set_value(DP_SCREEN_SLEEP, False)
+    # Disable alarm sound/LED, keep display always on. tinytuya reports failure as an
+    # {"Error": ...} result rather than raising.
+    for dp, value in ((DP_ALARM_SWITCH, False), (DP_ALARM_BRIGHT, 0), (DP_SCREEN_SLEEP, False)):
+        result = d.set_value(dp, value)
+        if isinstance(result, dict) and "Error" in result:
+            logger.warning(
+                "Tuya sensor %s (%s) not configured: %s", device_id, ip, result["Error"]
+            )
+            return
 
     logger.info("Configured Tuya sensor %s (%s): alarm off, screen sleep off", device_id, ip)
 

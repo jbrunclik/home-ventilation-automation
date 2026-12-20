@@ -3,7 +3,7 @@ import logging
 import signal
 import time
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import httpx
 
@@ -232,7 +232,21 @@ async def _control_fan(
             humidity_values,
         )
 
-    loop.fan_states[fan_cfg.name] = new_state
+    loop.fan_states[fan_cfg.name] = _with_run_counters(state, new_state, now)
+
+
+_STARTS_WINDOW = timedelta(hours=24)
+
+
+def _with_run_counters(state: FanState, new_state: FanState, now: datetime) -> FanState:
+    """Carry speed_since and the 24 h start log over to the committed state."""
+    starts = [t for t in state.starts if now - t < _STARTS_WINDOW]
+    speed_since = state.speed_since
+    if new_state.current_speed != state.current_speed:
+        speed_since = now
+        if state.current_speed == FanSpeed.OFF:
+            starts.append(now)
+    return replace(new_state, speed_since=speed_since, starts=starts)
 
 
 async def _control_fan_logged(
@@ -243,6 +257,32 @@ async def _control_fan_logged(
         await _control_fan(loop, fan_cfg, now, monotonic_now, read_sensors)
     except Exception:
         logger.exception("[%s] Error in control cycle", fan_cfg.name)
+
+
+async def _configure_devices(config: Config, shelly_client: httpx.AsyncClient) -> None:
+    """Configure every device at once. Each step is best-effort and touches its own device;
+    run in sequence, asleep H&Ts and a dead Tuya kept the fans off ~22 s on every start."""
+    steps = []
+    for fan_cfg in config.fans:
+        if fan_cfg.shelly_host:
+            steps.append(
+                configure_shelly_device(
+                    shelly_client,
+                    fan_cfg.shelly_host,
+                    fan_cfg.switch_inputs,
+                    config.webhook_host,
+                    config.webhook_port,
+                )
+            )
+        for sensor_ip in fan_cfg.humidity_sensor_ips:
+            steps.append(
+                configure_humidity_sensor(
+                    shelly_client, sensor_ip, config.webhook_host, config.webhook_port
+                )
+            )
+        for sensor in fan_cfg.co2_sensors:
+            steps.append(configure_tuya_sensor(sensor.device_id, sensor.ip, sensor.local_key))
+    await asyncio.gather(*steps)
 
 
 async def run(config: Config) -> None:
@@ -291,22 +331,7 @@ async def run(config: Config) -> None:
     }
     last_sensor_poll = 0.0  # force immediate first sensor read
 
-    # Configure devices on startup
-    for fan_cfg in config.fans:
-        if fan_cfg.shelly_host:
-            await configure_shelly_device(
-                shelly_client,
-                fan_cfg.shelly_host,
-                fan_cfg.switch_inputs,
-                config.webhook_host,
-                config.webhook_port,
-            )
-        for sensor_ip in fan_cfg.humidity_sensor_ips:
-            await configure_humidity_sensor(
-                shelly_client, sensor_ip, config.webhook_host, config.webhook_port
-            )
-        for sensor in fan_cfg.co2_sensors:
-            await configure_tuya_sensor(sensor.device_id, sensor.ip, sensor.local_key)
+    await _configure_devices(config, shelly_client)
 
     ctl = _Loop(
         config=config,

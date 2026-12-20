@@ -173,7 +173,7 @@ def test_missing_humidity_omitted(tmp_path):
         tmp_path, [fan_cfg], fan_states, cached_readings, sensor_cache, reading_cache, NOW
     )
 
-    assert data["fans"] == [{"label": "Shower", "speed": "high"}]
+    assert data["fans"] == [{"label": "Shower", "speed": "high", "starts_24h": 0}]
 
 
 def test_stale_humidity_is_reported_not_dropped(tmp_path):
@@ -317,3 +317,21 @@ def test_frozen_co2_is_stale_even_while_temperature_moves(tmp_path):
     status = _write(tmp_path, [fan_cfg], {}, {"shower": []}, sensor_cache, reading_cache, last)
 
     assert status["sensors"][0]["stale"] is True
+
+
+def test_run_counters_are_reported(tmp_path):
+    fan_cfg = _make_fan_config()
+    since = NOW - timedelta(minutes=7)
+    fan_states = {
+        "shower": FanState(
+            current_speed=FanSpeed.LOW,
+            speed_since=since,
+            starts=[NOW - timedelta(hours=30), NOW - timedelta(hours=2), since],
+        )
+    }
+    sensor_cache, reading_cache = _caches(tmp_path)
+
+    status = _write(tmp_path, [fan_cfg], fan_states, {}, sensor_cache, reading_cache, NOW)
+
+    assert status["fans"][0]["speed_since"] == since.isoformat()
+    assert status["fans"][0]["starts_24h"] == 2

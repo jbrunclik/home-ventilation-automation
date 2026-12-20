@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 
@@ -27,3 +27,7 @@ class FanState:
     # Why the fan runs at current_speed: switch, override, humidity, co2, schedule,
     # min_run or idle
     reason: str = ""
+    # Run counters, kept by the daemon (not decide_speed): when current_speed began,
+    # and the OFF -> running starts of the last 24 h (short-cycling shows up here)
+    speed_since: datetime | None = None
+    starts: list[datetime] = field(default_factory=list)

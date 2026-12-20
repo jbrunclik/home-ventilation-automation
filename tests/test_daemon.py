@@ -383,3 +383,82 @@ async def test_fan_without_shelly_does_not_spin_the_loop(tmp_path, reading_cache
     await _control_fan(loop, fan, NOW, monotonic_now=1000.0, read_sensors=False)
 
     assert loop.last_command_time["sensors_only"] == 1000.0
+
+
+async def test_devices_are_configured_concurrently(monkeypatch):
+    """Sequential setup took ~22 s (asleep H&Ts, a dead Tuya), all of it with the fans off."""
+    from home_ventilation.daemon import _configure_devices
+
+    done = []
+
+    async def slow(*args, **kwargs):
+        await asyncio.to_thread(time.sleep, 0.2)
+        done.append(args)
+
+    for name in ("configure_shelly_device", "configure_humidity_sensor", "configure_tuya_sensor"):
+        monkeypatch.setattr(f"home_ventilation.daemon.{name}", slow)
+    fans = [
+        FanConfig(
+            name="shower",
+            shelly_host="10.0.0.51",
+            humidity_sensor_ips=["10.0.0.50"],
+            co2_sensors=[_sensor(1)],
+        ),
+        FanConfig(name="bathroom", shelly_host=HOST, co2_sensors=[_sensor(2), _sensor(3)]),
+    ]
+    config = Config(
+        poll_interval_seconds=30,
+        reconciliation_interval_seconds=60,
+        manual_override_minutes=10,
+        thresholds=DEFAULT_THRESHOLDS,
+        fans=fans,
+        webhook_host="10.0.0.1",
+    )
+
+    start = time.monotonic()
+    await _configure_devices(config, httpx.AsyncClient())
+
+    assert len(done) == 6
+    assert time.monotonic() - start < 0.5
+
+
+class TestRunCounters:
+    async def _cycle(self, loop, fan, co2, t, mono):
+        loop.reading_cache.observe("dev1", TuyaSensorReading(co2=co2), t)
+        await _control_fan(loop, fan, t, monotonic_now=mono, read_sensors=False)
+
+    async def test_start_is_counted_and_speed_since_set(self, tmp_path, reading_cache):
+        fan = FanConfig(name="shower", shelly_host=HOST, co2_sensors=[_sensor(1)])
+        loop = _loop(tmp_path, reading_cache, _ok, fan)
+
+        await self._cycle(loop, fan, 900, NOW, 1000.0)
+
+        state = loop.fan_states["shower"]
+        assert state.speed_since == NOW
+        assert state.starts == [NOW]
+
+    async def test_unchanged_speed_keeps_its_counters(self, tmp_path, reading_cache):
+        fan = FanConfig(name="shower", shelly_host=HOST, co2_sensors=[_sensor(1)])
+        loop = _loop(tmp_path, reading_cache, _ok, fan)
+        await self._cycle(loop, fan, 900, NOW, 1000.0)
+
+        later = NOW + timedelta(seconds=30)
+        await self._cycle(loop, fan, 905, later, 1030.0)
+
+        state = loop.fan_states["shower"]
+        assert state.speed_since == NOW
+        assert state.starts == [NOW]
+
+    async def test_only_starts_from_off_count_and_old_ones_drop(self, tmp_path, reading_cache):
+        fan = FanConfig(name="shower", shelly_host=HOST, co2_sensors=[_sensor(1)])
+        loop = _loop(tmp_path, reading_cache, _ok, fan)
+        old = NOW - timedelta(hours=25)
+        loop.fan_states["shower"] = FanState(
+            current_speed=FanSpeed.LOW, starts=[old], speed_since=old
+        )
+
+        await self._cycle(loop, fan, 1300, NOW, 1000.0)  # LOW -> HIGH: not a start
+
+        state = loop.fan_states["shower"]
+        assert state.speed_since == NOW
+        assert state.starts == []

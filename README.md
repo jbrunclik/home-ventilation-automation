@@ -46,7 +46,8 @@ dashboard). Contract **version 2**:
     {"label": "Bibi", "stale": true, "read_at": "...", "changed_at": "..."}
   ],
   "fans": [
-    {"label": "Shower", "speed": "low", "reason": "co2", "humidity": 51.2,
+    {"label": "Shower", "speed": "low", "reason": "co2", "speed_since": "...",
+     "starts_24h": 6, "humidity": 51.2,
      "humidity_updated_at": "...", "humidity_stale": false}
   ]
 }
@@ -66,6 +67,9 @@ dashboard). Contract **version 2**:
   cannot see.
 - A fan's `reason` says why it runs at `speed`: `switch`, `override`,
   `humidity`, `co2`, `schedule`, `min_run` or `idle`.
+- `speed_since` is when the fan last changed speed; `starts_24h` counts OFF →
+  running starts in the last 24 h (a high count means short-cycling). Both reset
+  when the daemon restarts.
 - **Every configured sensor is always emitted**, even with no data, so a dead
   sensor is distinguishable from one that was never configured.
 - An absent value key means "no reading". A value is never emitted as `0` to
