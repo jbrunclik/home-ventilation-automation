@@ -37,7 +37,9 @@ bool loadConfig(Config& config) {
     // Timing
     config.poll_interval_seconds = doc["poll_interval_seconds"] | 30;
     config.reconciliation_interval_seconds = doc["reconciliation_interval_seconds"] | 60;
-    config.manual_override_minutes = doc["manual_override_minutes"] | 10;
+    config.manual_override_minutes = doc["manual_override_minutes"] | 15;
+    config.min_run_minutes = doc["min_run_minutes"] | 0;
+    if (config.min_run_minutes < 0) config.min_run_minutes = 0;
     config.webhook_port = doc["webhook_port"] | 8090;
     config.display_rotation = doc["display_rotation"] | 0;
 
@@ -52,13 +54,19 @@ bool loadConfig(Config& config) {
     // Shelly
     copyStr(doc["shelly_host"] | "", config.shelly_host, sizeof(config.shelly_host));
 
-    // Switch inputs
+    // Switch inputs: physical Shelly input IDs (0 or 1)
     JsonArray inputs = doc["switch_inputs"];
     config.switch_input_count = 0;
     if (inputs) {
         for (JsonVariant v : inputs) {
+            int id = v.as<int>();
+            if (id < 0 || id >= MAX_SWITCH_INPUTS) {
+                Serial.printf("Config: ignoring switch input %d (must be 0-%d)\n", id,
+                              MAX_SWITCH_INPUTS - 1);
+                continue;
+            }
             if (config.switch_input_count < MAX_SWITCH_INPUTS) {
-                config.switch_inputs[config.switch_input_count++] = v.as<int>();
+                config.switch_inputs[config.switch_input_count++] = id;
             }
         }
     }

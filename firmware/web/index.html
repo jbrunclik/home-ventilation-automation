@@ -106,7 +106,7 @@ async function poll(){
     const d=await r.json();
     document.getElementById('err').style.display='none';ok=true;
     const co2El=document.getElementById('co2');
-    if(d.co2_ppm!=null){co2El.textContent=d.co2_ppm;co2El.className='co2 '+(d.co2_ppm<800?'g':d.co2_ppm<=1200?'y':'r');}
+    if(d.co2_ppm!=null){co2El.textContent=d.co2_ppm;co2El.className='co2 '+(d.co2_stale?'x':d.co2_ppm<800?'g':d.co2_ppm<=1200?'y':'r');}
     else{co2El.textContent='---';co2El.className='co2 x';}
     document.getElementById('temp').textContent=d.temperature!=null?d.temperature.toFixed(1)+'\u00b0':'---';
     document.getElementById('hum').textContent=d.humidity!=null?d.humidity.toFixed(0)+'%':'---';

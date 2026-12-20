@@ -30,7 +30,8 @@ struct Config {
     char timezone[64] = "CET-1CEST,M3.5.0,M10.5.0/3";
     int poll_interval_seconds = 30;
     int reconciliation_interval_seconds = 60;
-    int manual_override_minutes = 10;
+    int manual_override_minutes = 15;
+    int min_run_minutes = 0;  // 0 = disabled
     int webhook_port = 8090;
     int display_rotation = 0;  // 0-3 (M5 rotation values)
     ThresholdsConfig thresholds;

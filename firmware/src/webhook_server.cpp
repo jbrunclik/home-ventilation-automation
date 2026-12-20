@@ -8,6 +8,7 @@ static WebServer* server = nullptr;
 static WebhookState* g_state = nullptr;
 static const FanState* g_fan_state = nullptr;
 static const TuyaReading* g_reading = nullptr;
+static const bool* g_co2_stale = nullptr;
 static const History* g_history = nullptr;
 static const Config* g_config = nullptr;
 
@@ -69,16 +70,20 @@ static void handleStatus() {
         doc["override_remaining_seconds"] = remaining > 0 ? remaining / 1000 : 0;
     }
 
-    if (g_reading->valid) {
-        doc["co2_ppm"] = g_reading->co2;
-        if (g_reading->temperature >= 0) doc["temperature"] = g_reading->temperature;
-        if (g_reading->humidity >= 0) doc["humidity"] = g_reading->humidity;
-        if (g_reading->pm25 >= 0) doc["pm25"] = g_reading->pm25;
-    }
+    // Last known values; co2_stale says whether CO2 is usable for control.
+    if (g_reading->co2 >= 0) doc["co2_ppm"] = g_reading->co2;
+    doc["co2_stale"] = *g_co2_stale;
+    if (g_reading->temperature >= 0) doc["temperature"] = g_reading->temperature;
+    if (g_reading->humidity >= 0) doc["humidity"] = g_reading->humidity;
+    if (g_reading->pm25 >= 0) doc["pm25"] = g_reading->pm25;
 
     bool sw_active = false;
     for (int i = 0; i < g_config->switch_input_count; i++) {
-        if (g_state->switch_states[i]) { sw_active = true; break; }
+        int id = g_config->switch_inputs[i];
+        if (id >= 0 && id < MAX_SWITCH_INPUTS && g_state->switch_states[id]) {
+            sw_active = true;
+            break;
+        }
     }
     doc["switch_active"] = sw_active;
 
@@ -116,10 +121,12 @@ static void handleHistory() {
 
 void webhookServerSetup(int port, WebhookState* state,
                         const FanState* fan_state, const TuyaReading* reading,
-                        const History* history, const Config* config) {
+                        const bool* co2_stale, const History* history,
+                        const Config* config) {
     g_state = state;
     g_fan_state = fan_state;
     g_reading = reading;
+    g_co2_stale = co2_stale;
     g_history = history;
     g_config = config;
 

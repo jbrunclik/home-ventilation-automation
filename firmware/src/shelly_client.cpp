@@ -47,17 +47,11 @@ static const char* speedToRpc(FanSpeed speed) {
 
 bool shellySetFanSpeed(const char* host, FanSpeed speed) {
     // Stop first — cover can't switch directly between Open and Close
-    if (!shellyGet(host, "/rpc/Cover.Stop?id=0")) {
-        Serial.printf("Shelly: failed to stop cover on %s\n", host);
-        return false;
-    }
+    if (!shellyGet(host, "/rpc/Cover.Stop?id=0")) return false;
 
     if (speed != FanSpeed::SPEED_OFF) {
         delay(500);  // Brief delay for firmware to complete stop transition
-        if (!shellyGet(host, speedToRpc(speed))) {
-            Serial.printf("Shelly: failed to set %s on %s\n", fanSpeedStr(speed), host);
-            return false;
-        }
+        if (!shellyGet(host, speedToRpc(speed))) return false;
     }
 
     Serial.printf("Shelly: set fan speed to %s on %s\n", fanSpeedStr(speed), host);
@@ -65,21 +59,20 @@ bool shellySetFanSpeed(const char* host, FanSpeed speed) {
 }
 
 bool shellyRefreshFanSpeed(const char* host, FanSpeed speed) {
-    if (!shellyGet(host, speedToRpc(speed))) {
-        Serial.printf("Shelly: failed to refresh %s on %s\n", fanSpeedStr(speed), host);
-        return false;
-    }
-    return true;
+    return shellyGet(host, speedToRpc(speed));
 }
 
-int shellyGetSwitchInputs(const char* host, bool* states, int count) {
+int shellyGetSwitchInputs(const char* host, const int* input_ids, bool* states, bool* ok,
+                          int count) {
     int read = 0;
-    for (int i = 0; i < count && i < 2; i++) {
+    for (int i = 0; i < count; i++) {
+        ok[i] = false;
         char path[48];
-        snprintf(path, sizeof(path), "/rpc/Input.GetStatus?id=%d", i);
+        snprintf(path, sizeof(path), "/rpc/Input.GetStatus?id=%d", input_ids[i]);
         JsonDocument doc;
         if (shellyGet(host, path, &doc)) {
             states[i] = doc["state"] | false;
+            ok[i] = true;
             read++;
         }
     }
@@ -238,7 +231,32 @@ bool shellyConfigureWebhooks(const char* host, const int* switch_inputs,
     return true;
 }
 
-bool shellyRemoveScripts(const char* host) {
+// Markers identifying this project's standalone script (any version) by name or code.
+static const char* const PROJECT_SCRIPT_MARKERS[] = {
+    "cover-switch-override",
+    "Cover Switch Override",
+    "Shelly 2PM Fan Controller (cover mode)",
+};
+
+static bool containsMarker(const char* text) {
+    for (const char* marker : PROJECT_SCRIPT_MARKERS) {
+        if (strcasestr(text, marker)) return true;
+    }
+    return false;
+}
+
+static bool isProjectScript(const char* host, int id, const char* name) {
+    if (containsMarker(name)) return true;
+
+    // Name is chosen by the user at install time — fall back to the code header.
+    char path[64];
+    snprintf(path, sizeof(path), "/rpc/Script.GetCode?id=%d&offset=0&len=512", id);
+    JsonDocument doc;
+    if (!shellyGet(host, path, &doc)) return false;
+    return containsMarker(doc["data"] | "");
+}
+
+bool shellyRemoveProjectScript(const char* host) {
     JsonDocument doc;
     if (!shellyGet(host, "/rpc/Script.List", &doc)) {
         Serial.printf("Shelly: failed to list scripts on %s\n", host);
@@ -246,28 +264,26 @@ bool shellyRemoveScripts(const char* host) {
     }
 
     JsonArray scripts = doc["scripts"];
-    if (!scripts || scripts.size() == 0) {
-        Serial.printf("Shelly: no scripts to remove on %s\n", host);
-        return true;
-    }
-
+    int removed = 0;
     for (JsonObject script : scripts) {
         int id = script["id"] | -1;
         bool running = script["running"] | false;
-        const char* name = script["name"] | "unknown";
-
-        if (running) {
-            char body[32];
-            snprintf(body, sizeof(body), R"({"id":%d})", id);
-            shellyPost(host, "/rpc/Script.Stop", body);
-            Serial.printf("Shelly: stopped script '%s' (id=%d) on %s\n", name, id, host);
-        }
+        const char* name = script["name"] | "";
+        if (id < 0 || !isProjectScript(host, id, name)) continue;
 
         char body[32];
         snprintf(body, sizeof(body), R"({"id":%d})", id);
+        if (running) {
+            shellyPost(host, "/rpc/Script.Stop", body);
+            Serial.printf("Shelly: stopped script '%s' (id=%d) on %s\n", name, id, host);
+        }
         shellyPost(host, "/rpc/Script.Delete", body);
         Serial.printf("Shelly: deleted script '%s' (id=%d) on %s\n", name, id, host);
+        removed++;
     }
 
+    if (removed == 0) {
+        Serial.printf("Shelly: no cover-switch-override script on %s\n", host);
+    }
     return true;
 }

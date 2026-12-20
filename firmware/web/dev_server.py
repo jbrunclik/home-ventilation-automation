@@ -28,6 +28,7 @@ def get_status() -> dict:
         "uptime_seconds": int(now - START_TIME),
         "wifi_rssi": -52,
         "co2_ppm": int(850 + 200 * math.sin(t * 0.3)),
+        "co2_stale": False,
         "temperature": round(22.5 + 1.5 * math.sin(t * 0.1), 1),
         "humidity": round(55 + 10 * math.sin(t * 0.2), 1),
         "pm25": round(8 + 4 * abs(math.sin(t * 0.15)), 1),

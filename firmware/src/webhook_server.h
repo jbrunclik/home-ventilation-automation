@@ -14,7 +14,10 @@ struct WebhookState {
     volatile PendingAction pending_action = PendingAction::NONE;
 };
 
+// switch_states is indexed by physical Shelly input ID.
+// co2_stale: true when the CO2 reading is unreachable, frozen, or never read.
 void webhookServerSetup(int port, WebhookState* state,
                         const FanState* fan_state, const TuyaReading* reading,
-                        const History* history, const Config* config);
+                        const bool* co2_stale, const History* history,
+                        const Config* config);
 void webhookServerLoop();

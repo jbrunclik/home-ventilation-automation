@@ -44,6 +44,37 @@ static bool millisBefore(unsigned long a, unsigned long b) {
     return (long)(a - b) < 0;
 }
 
+// Automatic demand: CO2 thresholds (with hysteresis), then periodic schedule.
+static FanSpeed automaticSpeed(int co2_value, FanSpeed current_speed,
+                               const ThresholdsConfig& thresholds,
+                               const struct tm& now_time, const ScheduleConfig* schedule) {
+    // CO2 check with hysteresis
+    if (co2_value >= 0) {
+        int eff_co2_high = thresholds.co2_high;
+        int eff_co2_low = thresholds.co2_low;
+        if (current_speed == FanSpeed::SPEED_HIGH) {
+            eff_co2_high -= thresholds.co2_hysteresis;
+        }
+        if (current_speed == FanSpeed::SPEED_LOW || current_speed == FanSpeed::SPEED_HIGH) {
+            eff_co2_low -= thresholds.co2_hysteresis;
+        }
+
+        if (co2_value > eff_co2_high) {
+            return applyMaxSpeed(FanSpeed::SPEED_HIGH, schedule, now_time.tm_hour);
+        }
+        if (co2_value >= eff_co2_low) {
+            return applyMaxSpeed(FanSpeed::SPEED_LOW, schedule, now_time.tm_hour);
+        }
+    }
+
+    // Time-based schedule
+    if (schedule && isScheduleActive(*schedule, now_time.tm_hour, now_time.tm_min)) {
+        return speedFromStr(schedule->speed);
+    }
+
+    return FanSpeed::SPEED_OFF;
+}
+
 DecisionResult decideSpeed(
     int co2_value,
     const bool* switch_states,
@@ -53,13 +84,17 @@ DecisionResult decideSpeed(
     int override_minutes,
     unsigned long now_ms,
     const struct tm& now_time,
-    const ScheduleConfig* schedule
+    const ScheduleConfig* schedule,
+    int min_run_minutes
 ) {
     FanState ns;
     ns.has_previous = true;
     for (int i = 0; i < switch_count && i < MAX_SWITCHES; i++) {
         ns.previous_switch_states[i] = switch_states[i];
     }
+    // Manual paths carry the automatic run start through unchanged.
+    ns.auto_run_since_ms = current_state.auto_run_since_ms;
+    ns.has_auto_run = current_state.has_auto_run;
 
     unsigned long override_until = current_state.override_until_ms;
 
@@ -92,49 +127,28 @@ DecisionResult decideSpeed(
     }
 
     // Clear expired override
-    override_until = 0;
+    ns.override_until_ms = 0;
 
-    // 2. CO2 check with hysteresis
+    // 2–3. Automatic demand: CO2, then schedule
     FanSpeed current_speed = current_state.current_speed;
-    if (co2_value >= 0) {
-        int eff_co2_high = thresholds.co2_high;
-        int eff_co2_low = thresholds.co2_low;
-        if (current_speed == FanSpeed::SPEED_HIGH) {
-            eff_co2_high -= thresholds.co2_hysteresis;
-        }
-        if (current_speed == FanSpeed::SPEED_LOW || current_speed == FanSpeed::SPEED_HIGH) {
-            eff_co2_low -= thresholds.co2_hysteresis;
-        }
+    FanSpeed speed = automaticSpeed(co2_value, current_speed, thresholds, now_time, schedule);
 
-        FanSpeed speed = FanSpeed::SPEED_OFF;
-        bool has_speed = false;
-        if (co2_value > eff_co2_high) {
-            speed = FanSpeed::SPEED_HIGH;
-            has_speed = true;
-        } else if (co2_value >= eff_co2_low) {
-            speed = FanSpeed::SPEED_LOW;
-            has_speed = true;
+    if (speed != FanSpeed::SPEED_OFF) {
+        if (current_speed == FanSpeed::SPEED_OFF) {
+            ns.auto_run_since_ms = now_ms;
+            ns.has_auto_run = true;
         }
-
-        if (has_speed) {
-            int hour = now_time.tm_hour;
-            speed = applyMaxSpeed(speed, schedule, hour);
-            ns.current_speed = speed;
-            ns.override_until_ms = override_until;
-            return {speed, ns};
-        }
+    } else if (current_speed != FanSpeed::SPEED_OFF && current_state.has_auto_run &&
+               millisBefore(now_ms, current_state.auto_run_since_ms +
+                                        (unsigned long)min_run_minutes * 60UL * 1000UL)) {
+        // 4. Minimum run time: hold LOW instead of stopping early
+        speed = FanSpeed::SPEED_LOW;
     }
 
-    // 3. Time-based schedule
-    if (schedule && isScheduleActive(*schedule, now_time.tm_hour, now_time.tm_min)) {
-        FanSpeed speed = speedFromStr(schedule->speed);
-        ns.current_speed = speed;
-        ns.override_until_ms = override_until;
-        return {speed, ns};
+    if (speed == FanSpeed::SPEED_OFF) {
+        ns.auto_run_since_ms = 0;
+        ns.has_auto_run = false;
     }
-
-    // 4. Default: OFF
-    ns.current_speed = FanSpeed::SPEED_OFF;
-    ns.override_until_ms = override_until;
-    return {FanSpeed::SPEED_OFF, ns};
+    ns.current_speed = speed;
+    return {speed, ns};
 }

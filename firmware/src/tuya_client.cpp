@@ -245,7 +245,16 @@ static bool queryStatus(WiFiClient& client, const uint8_t* session_key,
     out.pm25 = dps["101"] | -1.0f;
     out.valid = (out.co2 >= 0);
 
-    return out.valid;
+    // Zero sentinel: temperature and humidity both exactly 0 means the sensing
+    // element is not measuring. PM2.5 fails the same way. CO2 is kept — a
+    // frozen CO2 value is caught by the freshness check instead.
+    if (out.temperature == 0.0f && out.humidity == 0.0f) {
+        out.temperature = -1;
+        out.humidity = -1;
+        out.pm25 = -1;
+    }
+
+    return true;
 }
 
 // Send DPS command (command 0x0D) to set data points.
@@ -304,6 +313,7 @@ bool tuyaPollSensor(const TuyaSensorConfig& config, TuyaReading& out) {
     if (ok) {
         Serial.printf("Tuya: %s CO2=%d ppm, temp=%.0f, hum=%.0f%%, pm25=%.0f\n",
                       config.ip, out.co2, out.temperature, out.humidity, out.pm25);
+        if (!out.valid) Serial.printf("Tuya: %s response has no CO2 (DP 2)\n", config.ip);
     }
     return ok;
 }
