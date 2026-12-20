@@ -11,8 +11,9 @@ Automated control of bathroom exhaust fans (Ruck EC motors) based on CO2 levels,
 - **Config**: `config.toml` (thresholds, IPs, Tuya device keys)
 - **Webhook allowlist**: switch events are accepted only from a configured `shelly_host`,
   humidity only from a configured `humidity_sensor_ips` entry (exact IP match, 403 otherwise).
-  Humidity outside 0–100 or non-numeric → 400. A busy webhook port is logged and the daemon
-  keeps running on CO2 + schedule (switch state is then not seeded, so it reads as off)
+  Humidity outside 0–100 or non-numeric → 400; a switch event with a state other than on/off
+  or an input other than 0/1 → 400. A busy webhook port is logged and the daemon keeps
+  running on CO2 + schedule, with switches still read every reconciliation
 - **Device hardening** (every daemon start, fan Shellys and any awake H&T): Wi-Fi AP, BLE RPC,
   cloud and Matter off — writes only what differs, skips components the device lacks. **The
   daemon never reboots a Shelly**: a `restart_required` is logged; the reboot is your call
@@ -22,7 +23,7 @@ Automated control of bathroom exhaust fans (Ruck EC motors) based on CO2 levels,
 |---|---|---|
 | Webhook (instant) | Push from Shelly | Switch input changes + humidity updates |
 | Sensor poll (30s) | `poll_interval_seconds` | CO2 from Tuya sensors (local API) |
-| Reconciliation (60s) | `reconciliation_interval_seconds` | Re-issue cover command to prevent 300s auto-stop |
+| Reconciliation (60s) | `reconciliation_interval_seconds` | Re-issue cover command to prevent 300s auto-stop; read the wall-switch inputs (catches a lost webhook) |
 
 The main loop awaits an `asyncio.Event` with reconciliation timeout — webhooks and sensor polls set the event to wake it immediately.
 
@@ -33,11 +34,21 @@ The main loop awaits an `asyncio.Event` with reconciliation timeout — webhooks
 - **CRITICAL: Shelly MUST stay in cover mode — NEVER switch to relay/switch mode.** Cover mode enforces mutual exclusion (only one relay on at a time). If both relays energize simultaneously, both motor windings activate and the motor burns out.
 
 ### Decision priority (highest → lowest)
-1. Manual switch ON → HIGH while held; cooldown timer starts on release
+1. Manual switch ON → HIGH while held; cooldown timer starts on release (a release the
+   webhook saw is kept until the next decision, so a quick ON/OFF still starts it)
 2. Manual override (web/button) → HIGH for `manual_override_minutes`, then back to auto
-3. Humidity: >70% → HIGH, 60–70% → LOW (capped by `max_speed` during schedule window)
-4. CO2: >1200 ppm → HIGH, 800–1200 ppm → LOW, <800 → OFF (capped by `max_speed` during schedule window)
-5. Time-based schedule (per-fan, optional) → configurable speed (`run_minutes=0` disables periodic runs)
+3. Sensors — the **stronger** of the humidity and CO2 demands (capped by `max_speed` during
+   the schedule window):
+   - Humidity: >70% → HIGH, 60–70% → LOW
+   - CO2: >1200 ppm → HIGH, 800–1200 ppm → LOW, <800 → OFF
+4. Time-based schedule (per-fan, optional) → configurable speed, a floor under the sensor
+   demand (`run_minutes=0` disables periodic runs)
+5. Minimum run (per-fan `min_run_minutes`, default 0): once 3 or 4 starts the fan from OFF,
+   an OFF decision is held at LOW until it has run that long. HIGH is never delayed; a
+   switch/override run is not extended
+
+Each decision records a `reason` (`switch`, `override`, `humidity`, `co2`, `schedule`,
+`min_run`, `idle`), written to the status file per fan.
 
 ### Web UI / button controls (firmware)
 - **Auto mode**: press → starts HIGH with `manual_override_minutes` cooldown
@@ -62,6 +73,13 @@ Hysteresis: thresholds 2–3 have a dead band (`co2_hysteresis`, `humidity_hyste
   not advanced, so it still says when the device last actually answered.
 - `stale` is the producer's verdict — unreachable, frozen, or never read.
   Consumers trust it rather than re-deriving thresholds they cannot see.
+  CO2 has its own read/changed clock (`ReadingCache.co2_for_control`): a frozen
+  or no-longer-reported CO2 makes the sensor stale even while temperature moves.
+- **Fan control uses the same CO2 freshness**: a sensor's CO2 is left out once
+  unreachable (4 poll intervals) or frozen (`frozen_stale_seconds`). A response
+  with other values but no CO2 keeps the last CO2 without refreshing it — the
+  "fan stops for 30 s with CO2=[None]" bug.
+- Each fan carries `reason` (why it runs at `speed`).
 - **Every configured sensor is always emitted**, even with no data, so a dead
   sensor is distinguishable from one that was never configured.
 - An absent value key means "no reading". A value is never emitted as `0` to
@@ -118,7 +136,7 @@ just firmware-clean    # clean PlatformIO build artifacts
 | `firmware/` | ESP32 standalone controller (M5Stack AtomS3R) — full daemon port for apartments without a server |
 | `firmware/src/fan_logic.cpp` | C++ port of `fan.py` decision logic (CO2 only, no humidity) |
 | `firmware/src/tuya_client.cpp` | Tuya protocol 3.5 client (TCP + AES-GCM via Rhys Weatherley Crypto lib) |
-| `firmware/src/shelly_client.cpp` | Shelly HTTP API client (cover control + device config + script removal) |
+| `firmware/src/shelly_client.cpp` | Shelly HTTP API client (cover control + device config + removal of the project script) |
 | `firmware/src/display.cpp` | 128x128 IPS display — CO2 readout with sparkline, fan status, override countdown (sprite-buffered, flicker-free) |
 | `firmware/src/history.cpp` | Circular buffer of sensor readings for display sparkline and web UI charts |
 | `firmware/src/webhook_server.cpp` | HTTP server — serves web UI, `/status` JSON, `/api/control`, `/api/history`, Shelly webhooks |
@@ -134,6 +152,7 @@ just firmware-clean    # clean PlatformIO build artifacts
 - Ruff for linting/formatting, line-length 99
 - Tests focus on `fan.py` decision logic
 - When changing config options: update `config.example.toml`, `CLAUDE.md`, and decision priority list
+- `config.py` validates values at load (`_validate`) — add a check for any new option with a range
 - Shelly scripts must be ASCII-only (`Script.PutCode` rejects escaped non-ASCII)
 - Shelly cover input isolation: use `in_mode: "detached"` + `in_locked: true` in **separate** `Cover.SetConfig` calls (firmware ignores `in_locked` when sent with `in_mode`)
 - Wall toggle switches require Shelly input type `"switch"` (not `"button"`) to generate `"toggle"` events

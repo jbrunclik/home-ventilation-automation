@@ -91,7 +91,7 @@ async def test_input_state_off(webhook_client, switch_store, reevaluate):
 async def test_input_missing_state(webhook_client, switch_store, reevaluate):
     client = await webhook_client
     resp = await client.get("/webhook/shelly", params={"input_id": "0"})
-    assert resp.status == 200
+    assert resp.status == 400
     assert "127.0.0.1" not in switch_store
     assert not reevaluate.is_set()
 
@@ -99,7 +99,7 @@ async def test_input_missing_state(webhook_client, switch_store, reevaluate):
 async def test_input_invalid_input_id(webhook_client, switch_store, reevaluate):
     client = await webhook_client
     resp = await client.get("/webhook/shelly", params={"input_id": "abc", "state": "on"})
-    assert resp.status == 200
+    assert resp.status == 400
     assert "127.0.0.1" not in switch_store
     assert not reevaluate.is_set()
 
@@ -188,3 +188,56 @@ async def test_busy_port_returns_none(sensor_cache, switch_store, reevaluate):
         taken.listen()
         port = taken.getsockname()[1]
         assert await start_webhook_server(app, port) is None
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"input_id": "0", "state": "maybe"},
+        {"input_id": "2", "state": "on"},
+        {"input_id": "-1", "state": "off"},
+    ],
+)
+async def test_malformed_switch_event_rejected(webhook_client, switch_store, reevaluate, params):
+    """Anything but on/off used to read as OFF, which could start a bogus cooldown."""
+    client = await webhook_client
+    resp = await client.get("/webhook/shelly", params=params)
+    assert resp.status == 400
+    assert switch_store == {}
+    assert not reevaluate.is_set()
+
+
+async def test_release_is_recorded(sensor_cache, switch_store, reevaluate, aiohttp_client):
+    """ON and OFF can both land between two decisions; the release must not vanish."""
+    releases: dict[str, set[int]] = {}
+    app = create_webhook_app(
+        sensor_cache,
+        switch_store,
+        reevaluate,
+        switch_hosts={LOCAL},
+        humidity_hosts=set(),
+        switch_releases=releases,
+    )
+    client = await aiohttp_client(app)
+    await client.get("/webhook/shelly", params={"input_id": "0", "state": "on"})
+    await client.get("/webhook/shelly", params={"input_id": "0", "state": "off"})
+
+    assert releases == {LOCAL: {0}}
+
+
+async def test_off_without_on_is_no_release(
+    sensor_cache, switch_store, reevaluate, aiohttp_client
+):
+    releases: dict[str, set[int]] = {}
+    app = create_webhook_app(
+        sensor_cache,
+        switch_store,
+        reevaluate,
+        switch_hosts={LOCAL},
+        humidity_hosts=set(),
+        switch_releases=releases,
+    )
+    client = await aiohttp_client(app)
+    await client.get("/webhook/shelly", params={"input_id": "0", "state": "off"})
+
+    assert releases == {}

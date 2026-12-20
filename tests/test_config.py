@@ -199,3 +199,41 @@ switch_inputs = [0, 1]
         assert cfg.fans[0].humidity_sensor_ips == ["10.0.0.50"]
         assert cfg.fans[1].switch_inputs == [0, 1]
         assert cfg.fans[1].humidity_sensor_ips == []
+
+
+class TestMinRun:
+    def test_defaults_to_disabled(self, tmp_path):
+        assert load_config(_write(tmp_path, MINIMAL)).fans[0].min_run_minutes == 0
+
+    def test_is_read_per_fan(self, tmp_path):
+        cfg = load_config(_write(tmp_path, MINIMAL + "min_run_minutes = 15\n"))
+        assert cfg.fans[0].min_run_minutes == 15
+
+
+class TestSanityChecks:
+    """Bad values are refused at startup, before any device is touched."""
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            _with_root("poll_interval_seconds = 0"),
+            _with_root("reconciliation_interval_seconds = 300"),  # the Shelly auto-stops at 300
+            _with_root("[thresholds]", "co2_low = 1200", "co2_high = 800"),
+            _with_root("[thresholds]", "humidity_low = 80.0", "humidity_high = 70.0"),
+            _with_root("[thresholds]", "co2_hysteresis = -1"),
+            MINIMAL + "switch_inputs = [2]\n",
+            MINIMAL + "min_run_minutes = -5\n",
+            MINIMAL + "\n[fans.shower.schedule]\nstart_hour = 24\nend_hour = 7\n",
+            MINIMAL
+            + "\n[fans.shower.schedule]\nstart_hour = 22\nend_hour = 7\nrun_minutes = 61\n",
+            MINIMAL + '\n[fans.shower.schedule]\nstart_hour = 22\nend_hour = 7\nspeed = "max"\n',
+            MINIMAL + '\n[fans.shower.schedule]\nstart_hour = 22\nend_hour = 7\nmax_speed = "x"\n',
+            MINIMAL + "\n[fans.shower.schedule]\nstart_hour = 7\nend_hour = 7\n",
+        ],
+    )
+    def test_rejected(self, tmp_path, body):
+        with pytest.raises(ValueError):
+            load_config(_write(tmp_path, body))
+
+    def test_the_example_config_is_valid(self):
+        load_config(Path(__file__).parent.parent / "config.example.toml")

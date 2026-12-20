@@ -20,6 +20,7 @@ label = "Master Bathroom"
 shelly_host = "192.168.1.120"
 humidity_sensor_ips = ["192.168.1.150"]  # Shelly H&T Gen3 IPs (identified by source IP)
 switch_inputs = [0]
+min_run_minutes = 15  # an automatic start runs at least this long (0 = off; stops short-cycling)
 
 # Tuya CO2 sensors (local API, no cloud dependency)
 # Get device_id + local_key from Tuya IoT Developer Platform (iot.tuya.com)

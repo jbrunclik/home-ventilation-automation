@@ -9,6 +9,8 @@ from home_ventilation.sensor_cache import SensorCache
 
 logger = logging.getLogger(__name__)
 
+_SWITCH_INPUTS = ("0", "1")  # a Shelly 2PM has two inputs
+
 
 class _AccessLogger(AbstractAccessLogger):
     """Log HTTP 2xx at DEBUG, 4xx at WARNING, 5xx at ERROR."""
@@ -35,6 +37,7 @@ class _AccessLogger(AbstractAccessLogger):
 async def _handle_shelly_webhook(request: web.Request) -> web.Response:
     sensor_cache: SensorCache = request.app["sensor_cache"]
     switch_store: dict[str, dict[int, bool]] = request.app["switch_store"]
+    switch_releases: dict[str, set[int]] = request.app["switch_releases"]
     reevaluate: asyncio.Event = request.app["reevaluate"]
     src_ip = request.remote
 
@@ -65,21 +68,25 @@ async def _handle_shelly_webhook(request: web.Request) -> web.Response:
         logger.debug("Webhook: %s humidity=%.1f%%", src_ip, humidity)
         reevaluate.set()
     elif input_id_raw is not None:
-        state_raw = request.query.get("state")
-        if state_raw is None:
-            logger.warning("Webhook: %s input_id=%s but no state param", src_ip, input_id_raw)
-            return web.Response(text="OK")
+        state_raw = (request.query.get("state") or "").lower()
+        if input_id_raw not in _SWITCH_INPUTS or state_raw not in ("on", "off"):
+            # Anything but on/off used to read as OFF, which could fake a release.
+            logger.warning(
+                "Webhook: %s invalid switch event input_id=%r state=%r",
+                src_ip,
+                input_id_raw,
+                request.query.get("state"),
+            )
+            return web.Response(status=400, text="invalid switch event\n")
 
-        try:
-            input_id = int(input_id_raw)
-        except ValueError:
-            logger.warning("Webhook: %s invalid input_id=%r", src_ip, input_id_raw)
-            return web.Response(text="OK")
-
-        state = state_raw.lower() == "on"
-        if src_ip not in switch_store:
-            switch_store[src_ip] = {}
-        switch_store[src_ip][input_id] = state
+        input_id = int(input_id_raw)
+        state = state_raw == "on"
+        inputs = switch_store.setdefault(src_ip, {})
+        if inputs.get(input_id) and not state:
+            # Kept until the control cycle consumes it: ON and OFF can both land
+            # before the next decision, and the cooldown must still start.
+            switch_releases.setdefault(src_ip, set()).add(input_id)
+        inputs[input_id] = state
 
         logger.info("Webhook: %s input_id=%d state=%s", src_ip, input_id, state)
         reevaluate.set()
@@ -95,13 +102,18 @@ def create_webhook_app(
     reevaluate: asyncio.Event,
     switch_hosts: set[str],
     humidity_hosts: set[str],
+    switch_releases: dict[str, set[int]] | None = None,
 ) -> web.Application:
-    """switch_hosts / humidity_hosts: the IPs allowed to report each kind of event."""
+    """switch_hosts / humidity_hosts: the IPs allowed to report each kind of event.
+
+    switch_releases collects ON -> OFF transitions per host for the control cycle.
+    """
     app = web.Application()
     app["switch_hosts"] = frozenset(switch_hosts)
     app["humidity_hosts"] = frozenset(humidity_hosts)
     app["sensor_cache"] = sensor_cache
     app["switch_store"] = switch_store
+    app["switch_releases"] = switch_releases if switch_releases is not None else {}
     app["reevaluate"] = reevaluate
     app.router.add_route("*", "/webhook/shelly", _handle_shelly_webhook)
     return app

@@ -8,21 +8,17 @@ from home_ventilation.models import FanSpeed
 logger = logging.getLogger(__name__)
 
 
-async def get_switch_inputs(client: httpx.AsyncClient, host: str) -> dict[int, bool]:
-    """Read switch input states from Shelly 2PM Gen4."""
+async def read_switch_inputs(
+    client: httpx.AsyncClient, host: str, input_ids: list[int]
+) -> dict[int, bool]:
+    """Read the given switch inputs; raises on failure, because unknown is not OFF."""
     results = {}
-    for input_id in (0, 1):
-        try:
-            resp = await client.get(
-                f"http://{host}/rpc/Input.GetStatus",
-                params={"id": input_id},
-                timeout=5.0,
-            )
-            resp.raise_for_status()
-            data = resp.json()
-            results[input_id] = bool(data.get("state", False))
-        except Exception:
-            logger.exception("Failed to read switch input %d from %s", input_id, host)
+    for input_id in input_ids:
+        resp = await client.get(
+            f"http://{host}/rpc/Input.GetStatus", params={"id": input_id}, timeout=5.0
+        )
+        resp.raise_for_status()
+        results[input_id] = bool(resp.json().get("state", False))
     return results
 
 
@@ -114,6 +110,10 @@ async def configure_shelly_device(
     """
     try:
         await _harden(client, host)
+    except Exception:
+        # Optional side doors (AP, BLE, cloud, Matter): must not skip the motor setup.
+        logger.exception("Failed to harden Shelly device %s", host)
+    try:
         await _configure_cover(client, host)
         await _configure_inputs(client, host)
         await _configure_webhooks(client, host, switch_inputs, webhook_host, webhook_port)
@@ -172,7 +172,8 @@ async def _configure_cover(client: httpx.AsyncClient, host: str, maxtime: float 
     in_locked is set in a separate call — firmware ignores it when sent
     together with in_mode (see CLAUDE.md).
     """
-    await client.get(f"http://{host}/rpc/Cover.Stop", params={"id": 0}, timeout=5.0)
+    resp = await client.get(f"http://{host}/rpc/Cover.Stop", params={"id": 0}, timeout=5.0)
+    resp.raise_for_status()
     resp = await client.post(
         f"http://{host}/rpc/Cover.SetConfig",
         json={
@@ -205,11 +206,12 @@ async def _configure_inputs(client: httpx.AsyncClient, host: str) -> None:
         )
         resp.raise_for_status()
         if resp.json().get("type") != "switch":
-            await client.post(
+            resp = await client.post(
                 f"http://{host}/rpc/Input.SetConfig",
                 json={"id": input_id, "config": {"type": "switch"}},
                 timeout=5.0,
             )
+            resp.raise_for_status()
             logger.info("Set input:%d to switch type on %s", input_id, host)
 
 
@@ -245,7 +247,7 @@ async def _configure_webhooks(
     # Create missing
     for key, d in desired.items():
         if key not in current:
-            await client.post(
+            resp = await client.post(
                 f"http://{host}/rpc/Webhook.Create",
                 json={
                     "cid": d["cid"],
@@ -256,28 +258,33 @@ async def _configure_webhooks(
                 },
                 timeout=5.0,
             )
+            resp.raise_for_status()
             logger.info("Created webhook %s cid=%d on %s", d["event"], d["cid"], host)
             changes += 1
 
-    # Fix wrong URLs
+    # Fix wrong URLs, and re-enable disabled hooks (a disabled hook never fires)
     for key, d in desired.items():
-        if key in current and current[key]["urls"] != [d["url"]]:
-            await client.post(
+        if key in current and (
+            current[key]["urls"] != [d["url"]] or not current[key].get("enable", True)
+        ):
+            resp = await client.post(
                 f"http://{host}/rpc/Webhook.Update",
-                json={"id": current[key]["id"], "urls": [d["url"]]},
+                json={"id": current[key]["id"], "enable": True, "urls": [d["url"]]},
                 timeout=5.0,
             )
+            resp.raise_for_status()
             logger.info("Updated webhook %s cid=%d on %s", d["event"], d["cid"], host)
             changes += 1
 
     # Delete stale
     for key, c in current.items():
         if key not in desired:
-            await client.post(
+            resp = await client.post(
                 f"http://{host}/rpc/Webhook.Delete",
                 json={"id": c["id"]},
                 timeout=5.0,
             )
+            resp.raise_for_status()
             logger.info("Deleted stale webhook %s cid=%d on %s", c["event"], c["cid"], host)
             changes += 1
 
@@ -317,11 +324,12 @@ async def configure_humidity_sensor(
         )
         resp.raise_for_status()
         if resp.json().get("report_thr") != report_thr:
-            await client.post(
+            resp = await client.post(
                 f"http://{host}/rpc/Humidity.SetConfig",
                 json={"id": 0, "config": {"report_thr": report_thr}},
                 timeout=5.0,
             )
+            resp.raise_for_status()
             logger.info("Set humidity report_thr=%.1f on %s", report_thr, host)
 
         # Webhook: humidity.change
@@ -337,7 +345,7 @@ async def configure_humidity_sensor(
                 break
 
         if hum_hook is None:
-            await client.post(
+            resp = await client.post(
                 f"http://{host}/rpc/Webhook.Create",
                 json={
                     "cid": 0,
@@ -348,14 +356,16 @@ async def configure_humidity_sensor(
                 },
                 timeout=5.0,
             )
+            resp.raise_for_status()
             logger.info("Created humidity webhook on %s", host)
-        elif hum_hook["urls"] != [desired_url]:
-            await client.post(
+        elif hum_hook["urls"] != [desired_url] or not hum_hook.get("enable", True):
+            resp = await client.post(
                 f"http://{host}/rpc/Webhook.Update",
-                json={"id": hum_hook["id"], "urls": [desired_url]},
+                json={"id": hum_hook["id"], "enable": True, "urls": [desired_url]},
                 timeout=5.0,
             )
-            logger.info("Updated humidity webhook URL on %s", host)
+            resp.raise_for_status()
+            logger.info("Updated humidity webhook (URL, enabled) on %s", host)
         else:
             logger.info("H&T sensor %s already configured", host)
     except Exception:

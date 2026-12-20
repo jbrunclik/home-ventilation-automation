@@ -69,6 +69,8 @@ def write_status(
         speed = state.current_speed.value if state else "off"
 
         entry: dict = {"label": fan_cfg.label, "speed": speed}
+        if state and state.reason:
+            entry["reason"] = state.reason  # why it runs: co2, humidity, min_run, ...
         humidity = _fan_humidity(fan_cfg, sensor_cache, now)
         if humidity is not None:
             value, updated_at, is_stale = humidity

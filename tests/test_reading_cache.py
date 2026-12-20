@@ -167,3 +167,80 @@ def test_recent_expires_with_the_unreachable_window(tmp_path):
 
 def test_recent_of_never_read_device_is_none(tmp_path):
     assert _cache(tmp_path).recent("unknown", NOW) is None
+
+
+# --- CO2 for fan control: tracked on its own, so a partial response can't blank it ---
+
+
+def test_co2_for_control_serves_a_fresh_value(tmp_path):
+    cache = _cache(tmp_path)
+    cache.observe("dev1", TuyaSensorReading(co2=937), NOW)
+
+    assert cache.co2_for_control("dev1", NOW) == 937
+
+
+def test_co2_for_control_of_never_read_device_is_none(tmp_path):
+    assert _cache(tmp_path).co2_for_control("unknown", NOW) is None
+
+
+def test_partial_response_keeps_the_last_co2(tmp_path):
+    """The 00:08 incident: a response with temperature but no CO2 stopped the fan."""
+    cache = _cache(tmp_path)
+    cache.observe("dev1", TuyaSensorReading(co2=937, temperature=21.0), NOW)
+    later = NOW + timedelta(seconds=30)
+    cache.observe("dev1", TuyaSensorReading(temperature=21.0), later)
+
+    assert cache.co2_for_control("dev1", later) == 937
+
+
+def test_partial_responses_do_not_keep_co2_fresh(tmp_path):
+    """A CO2 channel that stopped reporting must expire, even though the device answers."""
+    cache = _cache(tmp_path)
+    cache.observe("dev1", TuyaSensorReading(co2=937, temperature=21.0), NOW)
+    for s in range(30, STALE_AFTER + 60, 30):
+        cache.observe(
+            "dev1", TuyaSensorReading(temperature=21.0 + s / 100), NOW + timedelta(seconds=s)
+        )
+
+    assert cache.co2_for_control("dev1", NOW + timedelta(seconds=STALE_AFTER + 1)) is None
+
+
+def test_unreachable_co2_expires(tmp_path):
+    cache = _cache(tmp_path)
+    cache.observe("dev1", TuyaSensorReading(co2=937), NOW)
+
+    assert cache.co2_for_control("dev1", NOW + timedelta(seconds=STALE_AFTER)) == 937
+    assert cache.co2_for_control("dev1", NOW + timedelta(seconds=STALE_AFTER + 1)) is None
+
+
+def test_frozen_co2_is_dropped_even_while_temperature_moves(tmp_path):
+    """A sensor stuck at 1500 ppm would otherwise hold a fan HIGH for good."""
+    cache = _cache(tmp_path)
+    t = NOW
+    while t <= NOW + timedelta(seconds=FROZEN_AFTER + 60):
+        cache.observe("dev1", TuyaSensorReading(co2=1500, temperature=t.second / 10), t)
+        t += timedelta(seconds=30)
+    last = t - timedelta(seconds=30)
+
+    assert cache.co2_for_control("dev1", last) is None
+
+
+def test_co2_tracking_survives_restart(tmp_path):
+    cache = _cache(tmp_path)
+    cache.observe("dev1", TuyaSensorReading(co2=1500), NOW)
+    cache.observe("dev1", TuyaSensorReading(temperature=20.0), NOW + timedelta(seconds=30))
+
+    reloaded = _cache(tmp_path)
+    assert reloaded.co2_for_control("dev1", NOW + timedelta(seconds=60)) == 1500
+    assert reloaded.co2_for_control("dev1", NOW + timedelta(seconds=FROZEN_AFTER + 1)) is None
+
+
+def test_cache_file_from_before_co2_tracking_still_loads(tmp_path):
+    path = tmp_path / "readings.json"
+    path.write_text(
+        '{"dev1": {"reading": {"co2": 900, "temperature": null, "humidity": null, "pm25": null},'
+        ' "read_at": "2026-09-06T10:00:00+00:00", "changed_at": "2026-09-06T10:00:00+00:00"}}'
+    )
+    cache = ReadingCache(str(path), STALE_AFTER, FROZEN_AFTER)
+
+    assert cache.co2_for_control("dev1", NOW + timedelta(seconds=30)) == 900

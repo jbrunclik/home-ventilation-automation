@@ -46,7 +46,7 @@ dashboard). Contract **version 2**:
     {"label": "Bibi", "stale": true, "read_at": "...", "changed_at": "..."}
   ],
   "fans": [
-    {"label": "Shower", "speed": "low", "humidity": 51.2,
+    {"label": "Shower", "speed": "low", "reason": "co2", "humidity": 51.2,
      "humidity_updated_at": "...", "humidity_stale": false}
   ]
 }
@@ -59,8 +59,13 @@ dashboard). Contract **version 2**:
   actually moved. Both are needed: a sensor can answer on the network while its
   sensing element is dead, which keeps `read_at` current and shows up only in
   `changed_at`.
-- `stale` is the daemon's verdict — unreachable, frozen, or never read.
-  Consumers trust it rather than re-deriving thresholds they cannot see.
+- `stale` is the daemon's verdict — unreachable, frozen, or never read. CO2
+  counts on its own: a sensor whose CO2 is frozen or no longer reported is
+  stale even while its temperature still moves, because fan control has
+  dropped that CO2. Consumers trust it rather than re-deriving thresholds they
+  cannot see.
+- A fan's `reason` says why it runs at `speed`: `switch`, `override`,
+  `humidity`, `co2`, `schedule`, `min_run` or `idle`.
 - **Every configured sensor is always emitted**, even with no data, so a dead
   sensor is distinguishable from one that was never configured.
 - An absent value key means "no reading". A value is never emitted as `0` to
@@ -96,7 +101,14 @@ See `docs/superpowers/specs/2026-09-06-status-freshness-contract-design.md`.
 Each fan section (`[fans.<name>]`) specifies:
 - `shelly_host` — IP of the Shelly 2PM Gen4
 - `humidity_sensor_ips` — Shelly H&T Gen3 IPs for webhook humidity (identified by source IP)
-- `switch_inputs` — Shelly input IDs for wall switches
+- `switch_inputs` — Shelly input IDs for wall switches (0 and/or 1)
+- `min_run_minutes` — once sensors or the schedule start the fan, keep at least LOW
+  this long (default 0 = off). Stops the fan short-cycling when its own airflow
+  pulls a room across the CO2 dead band within minutes. HIGH is never delayed,
+  and a wall-switch run is not extended.
+
+Out-of-range values (thresholds low ≥ high, schedule hours outside 0–23,
+`reconciliation_interval_seconds` ≥ 300, unknown speeds, …) are refused at startup.
 
 CO2 sensors are configured as named sub-tables under each fan:
 ```toml
@@ -107,6 +119,9 @@ local_key = "your_local_key"
 ```
 
 Multiple sensors per fan are supported — the daemon uses the max reading across all sensors.
+A sensor's CO2 is left out of that max once it has not been read for 4 poll intervals or has
+not changed for `frozen_stale_seconds`; a response that carries other values but no CO2
+keeps the last CO2 without refreshing it.
 
 ### Tuya local keys
 
@@ -161,7 +176,9 @@ curl -s "http://<shelly-ip>/rpc/Humidity.SetConfig" \
 
 ### Shelly 2PM Gen4 (switch inputs)
 
-Wall switch presses are pushed via webhook instead of polling. On startup, the daemon configures each 2PM: sets cover mode to detached + locked, ensures inputs are type "switch", and reconciles webhooks (creates missing, fixes wrong URLs, deletes stale) based on `switch_inputs` in `config.toml`.
+Wall switch presses are pushed via webhook; the daemon also reads the configured inputs
+every reconciliation (60 s), so a lost webhook can't hold a fan on HIGH, and a webhook
+that arrives during that read wins. On startup, the daemon configures each 2PM: sets cover mode to detached + locked, ensures inputs are type "switch", and reconciles webhooks (creates missing, fixes wrong URLs, deletes stale) based on `switch_inputs` in `config.toml`.
 
 #### Manual setup (if needed)
 
@@ -178,19 +195,23 @@ Only configure the inputs listed in `switch_inputs` for that fan.
 
 #### Testing
 
-```bash
-curl "http://localhost:8090/webhook/shelly?input_id=0&state=on"
-```
+Events are accepted only from the fan's configured `shelly_host` (403 otherwise), so
+test from the Shelly itself — flip the wall switch and watch `just logs` — rather than
+with curl from another machine. Malformed events (state other than on/off, input other
+than 0/1) get 400.
 
 ## Standalone Shelly Script (no daemon needed)
 
-If you can't run the Python daemon, [`shelly-scripts/cover-switch-override.js`](shelly-scripts/cover-switch-override.js) runs directly on the Shelly 2PM Gen2+ device — no external server required. Mirrors the Python daemon's architecture: cached state → pure decision logic (`desiredSpeed()`) → idempotent actuation (`applySpeed()`), making it easy to add new inputs like CO2 or humidity.
+If you can't run the Python daemon, [`shelly-scripts/cover-switch-override.js`](shelly-scripts/cover-switch-override.js) runs directly on the Shelly 2PM Gen2+ device — no external server required. Wall switch + schedule only (no CO2 or humidity): cached state → pure decision logic (`desiredSpeed()`) → serialized actuation.
 
 **Features (priority order):**
 1. **Switch override** — toggle → fan runs HIGH for `OVERRIDE_MINUTES` (default 10), then seamlessly transitions to schedule or off
 2. **Time-based schedule** — run LOW for first `SCHEDULE_RUN_MINUTES` of each hour during a configurable window (hours + weekdays)
 3. Auto-refreshes cover command every 60s to work around 300s auto-stop
-4. Detaches physical inputs on startup (`in_mode: "detached"` + `in_locked: true`) so only the script controls the cover
+4. Direction changes always go Stop → 500 ms → Open/Close, one command at a time; the speed is
+   committed only once the Shelly accepts the command, and the newest target wins mid-sequence
+5. Detaches physical inputs on startup (Stop, then `in_mode: "detached"`, then `in_locked: true`
+   in a separate call) so only the script controls the cover
 
 **Setup:**
 1. Set wall switch inputs to type **"switch"** (not "button") — required for `"toggle"` events:
@@ -205,15 +226,15 @@ If you can't run the Python daemon, [`shelly-scripts/cover-switch-override.js`](
 | `OVERRIDE_MINUTES` | 10 | Duration of switch override (HIGH) |
 | `INPUT_ID` | 0 | Which input triggers the override (0 or 1) |
 | `SCHEDULE_START_HOUR` | 8 | Schedule window start (inclusive) |
-| `SCHEDULE_END_HOUR` | 18 | Schedule window end (exclusive) |
+| `SCHEDULE_END_HOUR` | 18 | Schedule window end (exclusive); below the start it wraps past midnight (22 → 7) |
 | `SCHEDULE_RUN_MINUTES` | 10 | Run first N minutes of each hour |
-| `SCHEDULE_DAYS` | `[1,2,3,4,5]` | Active days (0=Sun, 1=Mon, ..., 6=Sat) |
+| `SCHEDULE_DAYS` | `[1,2,3,4,5]` | Active days (0=Sun, 1=Mon, ..., 6=Sat); after midnight a wrapping window counts as the day it started |
 
 Local time and DST are handled automatically via the device's configured timezone (Settings → Location).
 
-**Limitations:** no sensor-based control (CO2/humidity) yet — architecture is ready, just needs pollers and thresholds in `desiredSpeed()`.
+**Limitations:** no sensor-based control (CO2/humidity) — use the daemon or the ESP32 for that.
 
-**Note:** If switching to the ESP32 controller (see below), the ESP32 will automatically remove this script from the Shelly on its first boot.
+**Note:** If switching to the ESP32 controller (see below), the ESP32 removes this script from the Shelly on boot (matched by name or its header comment; other scripts are left alone), so two controllers never drive one fan.
 
 ## ESP32 Standalone Controller
 
@@ -228,7 +249,9 @@ For apartments without a server, the [`firmware/`](firmware/) directory contains
 - **Web UI** — single-page dashboard at `http://ventilation.local:8090/` with Catppuccin Mocha theme: live CO2/temp/humidity/PM2.5, fan control toggle, 12h trend charts, fan activity timeline (low=blue, high=red). Controls auto-disable when wall switch is active.
 - **Schedule + hysteresis** — same logic as the Python daemon
 - **OTA updates** — `pio run -t upload --upload-port ventilation.local`
-- **Auto-configures Shelly on boot** — removes existing scripts, sets cover mode, configures webhooks
+- **Auto-configures Shelly on boot** — removes this project's standalone script, sets cover mode, configures webhooks
+- **Sensor freshness** — CO2 counts for control only if read within 4 poll intervals and changed within 30 min (frozen sensor); `/status` reports `co2_stale`
+- **Minimum run** — `min_run_minutes`, same rule as the daemon
 
 ### Hardware
 
@@ -245,6 +268,8 @@ pip install platformio
 
 # Create config from TOML (or copy and edit the example)
 just firmware-config shower
+# A fan with several CO2 sensors: pick the one the ESP32 polls
+#   just firmware-config bathroom --co2-sensor living_room
 # Edit firmware/data/config.json — set wifi_ssid, wifi_password
 
 # Build and flash firmware + config
@@ -268,18 +293,21 @@ Config is a JSON file on the ESP32's LittleFS filesystem. See [`config.example.j
 | `timezone` | POSIX TZ string for schedule | `CET-1CEST,M3.5.0,M10.5.0/3` |
 | `poll_interval_seconds` | CO2 sensor polling interval | 30 |
 | `reconciliation_interval_seconds` | Re-issue cover command interval | 60 |
-| `manual_override_minutes` | Duration of switch override | 10 |
+| `manual_override_minutes` | Duration of switch override | 15 |
+| `min_run_minutes` | Minimum automatic run (0 = off) | 0 |
 | `shelly_host` | Shelly 2PM IP address | — |
 | `co2_sensor.device_id` / `ip` / `local_key` | Tuya sensor credentials | — |
 
-Use `scripts/toml2json.py` to convert an existing TOML config for a single fan.
+Use `scripts/toml2json.py` to convert an existing TOML config for a single fan. It refuses a fan
+with several CO2 sensors unless `--co2-sensor NAME` picks one, and warns that humidity sensors are
+ignored (the firmware has no humidity control).
 
 ### Endpoints
 
 | Endpoint | Method | Description |
 |---|---|---|
 | `/` | GET | Web UI dashboard |
-| `/status` | GET | JSON status (CO2, temperature, humidity, PM2.5, fan speed, switch state) |
+| `/status` | GET | JSON status (CO2 + `co2_stale`, temperature, humidity, PM2.5, fan speed, switch state) |
 | `/api/control?action=on\|cancel` | POST | Manual fan control (on = HIGH with cooldown, cancel = return to auto) |
 | `/api/history` | GET | JSON history for trend charts |
 | `/webhook/shelly` | GET | Shelly switch input webhooks |

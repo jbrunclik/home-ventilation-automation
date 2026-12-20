@@ -55,3 +55,15 @@ def test_corrupt_cache_file(tmp_path):
     path.write_text("not valid json {{{")
     cache = SensorCache(str(path), STALE_MINUTES)
     assert cache.get_humidity("10.0.0.50", NOW) is None
+
+
+def test_corrupt_entry_drops_the_ones_loaded_before_it(tmp_path):
+    """'Starting fresh' must mean empty, not half of a broken file."""
+    path = tmp_path / "cache.json"
+    path.write_text(
+        '{"10.0.0.50": {"humidity": 55.0, "timestamp": "2026-03-25T10:00:00+00:00"},'
+        ' "10.0.0.52": {"humidity": 60.0}}'
+    )
+    cache = SensorCache(str(path), stale_minutes=120)
+
+    assert cache.get_humidity("10.0.0.50", datetime(2026, 3, 25, 10, 1, tzinfo=UTC)) is None

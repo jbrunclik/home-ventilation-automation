@@ -2,7 +2,7 @@ import asyncio
 import logging
 import signal
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 
 import httpx
@@ -15,7 +15,7 @@ from home_ventilation.sensor_cache import SensorCache
 from home_ventilation.shelly import (
     configure_humidity_sensor,
     configure_shelly_device,
-    get_switch_inputs,
+    read_switch_inputs,
     refresh_fan_speed,
     set_fan_speed,
 )
@@ -76,6 +76,8 @@ class _Loop:
     last_command_time: dict[str, float]
     cached_readings: dict[str, list[TuyaSensorReading | None]]
     reachability: _Reachability
+    # ON -> OFF transitions from the webhook, consumed by the next control cycle
+    switch_releases: dict[str, set[int]] = field(default_factory=dict)
 
 
 async def _poll_sensors(
@@ -95,11 +97,65 @@ async def _poll_sensors(
     return readings
 
 
+async def _reconcile_switches(loop: _Loop, fan_cfg: FanConfig) -> bool:
+    """Read the wall switches from the Shelly, so a lost webhook can't hold HIGH forever.
+
+    A webhook that lands while the read is in flight is newer than the read, so it wins.
+    Returns False if the Shelly is unreachable; the known state is then kept.
+    """
+    host = fan_cfg.shelly_host
+    before = dict(loop.switch_store.get(host, {}))
+    try:
+        polled = await read_switch_inputs(loop.shelly, host, fan_cfg.switch_inputs)
+    except httpx.HTTPError as e:
+        loop.reachability.failed(fan_cfg.name, host, e)
+        return False
+    current = loop.switch_store.setdefault(host, {})
+    for input_id, state in polled.items():
+        if current.get(input_id) != before.get(input_id):
+            continue  # a webhook updated it meanwhile
+        if current.get(input_id, False) != state:
+            logger.info(
+                "[%s] Switch input %d is %s on the Shelly (webhook missed)",
+                fan_cfg.name,
+                input_id,
+                "on" if state else "off",
+            )
+        current[input_id] = state
+    return True
+
+
+def _replay_switch_releases(loop: _Loop, fan_cfg: FanConfig) -> FanState:
+    """Fold webhook-recorded releases into the fan state as a falling edge.
+
+    If ON and OFF both arrived since the last decision, the store already reads OFF
+    and the release would be invisible. Committed right away, so a failed command
+    can't lose it either.
+    """
+    state = loop.fan_states[fan_cfg.name]
+    released = loop.switch_releases.pop(fan_cfg.shelly_host, set()) & set(fan_cfg.switch_inputs)
+    if released:
+        previous = dict(state.previous_switch_states or {})
+        previous.update(dict.fromkeys(released, True))
+        state = replace(state, previous_switch_states=previous)
+        loop.fan_states[fan_cfg.name] = state
+    return state
+
+
 async def _control_fan(
     loop: _Loop, fan_cfg: FanConfig, now: datetime, monotonic_now: float, read_sensors: bool
 ) -> None:
     """One control cycle for one fan: read inputs, decide, command the Shelly."""
-    state = loop.fan_states[fan_cfg.name]
+    elapsed = monotonic_now - loop.last_command_time[fan_cfg.name]
+    needs_reconciliation = elapsed >= loop.config.reconciliation_interval_seconds
+
+    reconcile_switches = fan_cfg.shelly_host and fan_cfg.switch_inputs and needs_reconciliation
+    if reconcile_switches and not await _reconcile_switches(loop, fan_cfg):
+        # Shelly unreachable: a command would fail too. Retry at the next reconciliation.
+        loop.last_command_time[fan_cfg.name] = monotonic_now
+        return
+
+    state = _replay_switch_releases(loop, fan_cfg)
 
     # Poll Tuya sensors on the slow cadence (network I/O)
     if read_sensors:
@@ -119,8 +175,11 @@ async def _control_fan(
     else:
         relevant_switches = {}
 
-    # Extract CO2 values for fan control (other readings are display-only)
-    co2_values = [r.co2 if r else None for r in loop.cached_readings[fan_cfg.name]]
+    # CO2 for fan control: the last value per sensor, unless unreachable or frozen.
+    # Checked every cycle (webhook wakeups too), so a deadline expires on time.
+    co2_values = [
+        loop.reading_cache.co2_for_control(sensor.device_id, now) for sensor in fan_cfg.co2_sensors
+    ]
 
     # Decide speed
     new_speed, new_state = decide_speed(
@@ -132,11 +191,10 @@ async def _control_fan(
         override_minutes=loop.config.manual_override_minutes,
         now=now,
         schedule=fan_cfg.schedule,
+        min_run_minutes=fan_cfg.min_run_minutes,
     )
 
     speed_changed = new_speed != state.current_speed
-    elapsed = monotonic_now - loop.last_command_time[fan_cfg.name]
-    needs_reconciliation = elapsed >= loop.config.reconciliation_interval_seconds
 
     if fan_cfg.shelly_host and (speed_changed or needs_reconciliation):
         # Stamped before trying: a dead Shelly is retried at the reconciliation interval
@@ -144,6 +202,8 @@ async def _control_fan(
         loop.last_command_time[fan_cfg.name] = monotonic_now
         try:
             if speed_changed:
+                await set_fan_speed(loop.shelly, fan_cfg.shelly_host, new_speed)
+                # Logged once it took effect: an outage would otherwise repeat it every retry.
                 logger.info(
                     "[%s] Speed change: %s -> %s (CO2=%s, humidity=%s)",
                     fan_cfg.name,
@@ -152,7 +212,6 @@ async def _control_fan(
                     co2_values,
                     humidity_values,
                 )
-                await set_fan_speed(loop.shelly, fan_cfg.shelly_host, new_speed)
             else:
                 logger.debug("[%s] Reconciliation: re-issuing %s", fan_cfg.name, new_speed.value)
                 await refresh_fan_speed(loop.shelly, fan_cfg.shelly_host, new_speed)
@@ -161,6 +220,9 @@ async def _control_fan(
             loop.reachability.failed(fan_cfg.name, fan_cfg.shelly_host, e)
             return
         loop.reachability.ok(fan_cfg.name, fan_cfg.shelly_host)
+    elif not fan_cfg.shelly_host and needs_reconciliation:
+        # Nothing to command, but the deadline must move or the main loop never sleeps.
+        loop.last_command_time[fan_cfg.name] = monotonic_now
     elif read_sensors:
         logger.debug(
             "[%s] Speed unchanged: %s (CO2=%s, humidity=%s)",
@@ -198,6 +260,7 @@ async def run(config: Config) -> None:
 
     # Shared state for webhook-driven switch inputs
     switch_store: dict[str, dict[int, bool]] = {}
+    switch_releases: dict[str, set[int]] = {}
     reevaluate = asyncio.Event()
 
     sensor_cache = SensorCache(config.sensor_cache_path, config.humidity_stale_minutes)
@@ -212,6 +275,7 @@ async def run(config: Config) -> None:
         reevaluate,
         switch_hosts={fan.shelly_host for fan in config.fans if fan.shelly_host},
         humidity_hosts={ip for fan in config.fans for ip in fan.humidity_sensor_ips},
+        switch_releases=switch_releases,
     )
     webhook_runner = await start_webhook_server(webhook_app, config.webhook_port)
 
@@ -237,17 +301,6 @@ async def run(config: Config) -> None:
                 config.webhook_host,
                 config.webhook_port,
             )
-            if webhook_runner is None:
-                # No webhooks to report the release: a seeded ON would hold HIGH for good.
-                switch_store[fan_cfg.shelly_host] = {}
-            else:
-                try:
-                    initial_switches = await get_switch_inputs(shelly_client, fan_cfg.shelly_host)
-                    switch_store[fan_cfg.shelly_host] = initial_switches
-                    logger.info("[%s] Seeded switch state: %s", fan_cfg.name, initial_switches)
-                except Exception:
-                    logger.exception("[%s] Failed to seed switch state", fan_cfg.name)
-                    switch_store[fan_cfg.shelly_host] = {}
         for sensor_ip in fan_cfg.humidity_sensor_ips:
             await configure_humidity_sensor(
                 shelly_client, sensor_ip, config.webhook_host, config.webhook_port
@@ -265,6 +318,7 @@ async def run(config: Config) -> None:
         last_command_time=last_command_time,
         cached_readings=cached_readings,
         reachability=_Reachability(),
+        switch_releases=switch_releases,
     )
 
     logger.info(

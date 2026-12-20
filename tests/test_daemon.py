@@ -1,7 +1,7 @@
 import asyncio
 import logging
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -228,3 +228,158 @@ class TestUnreachableShelly:
             await _control_fan(loop, fan, NOW, monotonic_now=1000.0, read_sensors=False)
 
         assert not any("reachable" in r.getMessage() for r in caplog.records)
+
+
+def _ok(request):
+    return httpx.Response(200, json={})
+
+
+class TestCo2ForControl:
+    async def test_partial_response_does_not_stop_the_fan(
+        self, tmp_path, monkeypatch, reading_cache
+    ):
+        """00:08:32 low -> off (CO2=[None]), 00:09:02 off -> low (CO2=[937])."""
+        fan = FanConfig(name="shower", shelly_host=HOST, co2_sensors=[_sensor(1)])
+        loop = _loop(tmp_path, reading_cache, _ok, fan)
+        responses = iter(
+            [TuyaSensorReading(co2=937, temperature=21.0), TuyaSensorReading(temperature=21.0)]
+        )
+
+        async def poll(device_id, ip, local_key):
+            return next(responses)
+
+        monkeypatch.setattr("home_ventilation.daemon.poll_tuya_sensor", poll)
+        await _control_fan(loop, fan, NOW, monotonic_now=1000.0, read_sensors=True)
+        assert loop.fan_states["shower"].current_speed == FanSpeed.LOW
+
+        await _control_fan(
+            loop, fan, NOW + timedelta(seconds=30), monotonic_now=1030.0, read_sensors=True
+        )
+        assert loop.fan_states["shower"].current_speed == FanSpeed.LOW
+
+    async def test_frozen_sensor_does_not_drive_the_fan(
+        self, tmp_path, monkeypatch, reading_cache
+    ):
+        fan = FanConfig(name="bathroom", shelly_host=HOST, co2_sensors=[_sensor(1)])
+        loop = _loop(tmp_path, reading_cache, _ok, fan)
+        reading_cache.observe("dev1", TuyaSensorReading(co2=1500), NOW)
+
+        async def poll(device_id, ip, local_key):
+            return TuyaSensorReading(co2=1500)
+
+        monkeypatch.setattr("home_ventilation.daemon.poll_tuya_sensor", poll)
+        later = NOW + timedelta(seconds=1830)
+        await _control_fan(loop, fan, later, monotonic_now=1000.0, read_sensors=True)
+
+        assert loop.fan_states["bathroom"].current_speed == FanSpeed.OFF
+
+
+def _switch_handler(states: dict[int, bool], on_read=None):
+    """Shelly answering Input.GetStatus from `states`; cover commands succeed."""
+
+    def handler(request):
+        if request.url.path.endswith("Input.GetStatus"):
+            if on_read:
+                on_read()
+            return httpx.Response(200, json={"state": states[int(request.url.params["id"])]})
+        return httpx.Response(200, json={})
+
+    return handler
+
+
+class TestSwitchReconciliation:
+    async def test_lost_release_is_caught_and_starts_the_cooldown(self, tmp_path, reading_cache):
+        """The OFF webhook never arrived: HIGH would otherwise be re-sent forever."""
+        fan = FanConfig(name="bathroom", shelly_host=HOST, switch_inputs=[0])
+        loop = _loop(tmp_path, reading_cache, _switch_handler({0: False}), fan)
+        loop.switch_store[HOST] = {0: True}
+        loop.fan_states["bathroom"] = FanState(
+            current_speed=FanSpeed.HIGH, previous_switch_states={0: True}
+        )
+
+        await _control_fan(loop, fan, NOW, monotonic_now=1000.0, read_sensors=False)
+
+        assert loop.switch_store[HOST] == {0: False}
+        state = loop.fan_states["bathroom"]
+        assert state.current_speed == FanSpeed.HIGH
+        assert state.override_until == NOW + timedelta(minutes=10)
+
+    async def test_webhook_during_the_read_wins(self, tmp_path, reading_cache):
+        fan = FanConfig(name="bathroom", shelly_host=HOST, switch_inputs=[0])
+        loop = None
+
+        def press():  # the ON webhook lands while the (older) read is in flight
+            loop.switch_store[HOST][0] = True
+
+        loop = _loop(tmp_path, reading_cache, _switch_handler({0: False}, on_read=press), fan)
+        loop.switch_store[HOST] = {0: False}
+
+        await _control_fan(loop, fan, NOW, monotonic_now=1000.0, read_sensors=False)
+
+        assert loop.switch_store[HOST] == {0: True}
+        assert loop.fan_states["bathroom"].current_speed == FanSpeed.HIGH
+
+    async def test_failed_read_keeps_the_known_state(self, tmp_path, reading_cache):
+        fan = FanConfig(name="bathroom", shelly_host=HOST, switch_inputs=[0])
+        loop = _loop(tmp_path, reading_cache, _unreachable, fan)
+        loop.switch_store[HOST] = {0: True}
+
+        await _control_fan(loop, fan, NOW, monotonic_now=1000.0, read_sensors=False)
+
+        assert loop.switch_store[HOST] == {0: True}
+
+    async def test_inputs_are_not_read_between_reconciliations(self, tmp_path, reading_cache):
+        """A webhook wakeup must not wait on an extra HTTP round trip."""
+        fan = FanConfig(name="bathroom", shelly_host=HOST, switch_inputs=[0])
+        paths = []
+
+        def handler(request):
+            paths.append(request.url.path)
+            return httpx.Response(200, json={"state": False})
+
+        loop = _loop(tmp_path, reading_cache, handler, fan)
+        loop.last_command_time["bathroom"] = 990.0
+
+        await _control_fan(loop, fan, NOW, monotonic_now=1000.0, read_sensors=False)
+
+        assert not any(p.endswith("Input.GetStatus") for p in paths)
+
+
+class TestSwitchReleases:
+    async def test_quick_press_between_decisions_still_starts_the_cooldown(
+        self, tmp_path, reading_cache
+    ):
+        fan = FanConfig(name="bathroom", shelly_host=HOST, switch_inputs=[0])
+        loop = _loop(tmp_path, reading_cache, _ok, fan)
+        loop.last_command_time["bathroom"] = 990.0  # no reconciliation read
+        loop.switch_store[HOST] = {0: False}  # ON then OFF, both already applied
+        loop.switch_releases[HOST] = {0}
+
+        await _control_fan(loop, fan, NOW, monotonic_now=1000.0, read_sensors=False)
+
+        state = loop.fan_states["bathroom"]
+        assert state.current_speed == FanSpeed.HIGH
+        assert state.override_until == NOW + timedelta(minutes=10)
+        assert loop.switch_releases.get(HOST, set()) == set()
+
+
+async def test_failed_speed_change_is_not_logged_as_a_change(tmp_path, reading_cache, caplog):
+    """During an outage the change was logged on every retry (~120 lines an hour)."""
+    fan = FanConfig(name="bathroom", shelly_host=HOST)
+    loop = _loop(tmp_path, reading_cache, _unreachable, fan)
+    loop.fan_states["bathroom"] = FanState(current_speed=FanSpeed.LOW)
+
+    with caplog.at_level(logging.INFO, logger="home_ventilation.daemon"):
+        await _control_fan(loop, fan, NOW, monotonic_now=1000.0, read_sensors=False)
+
+    assert not any("Speed change" in r.getMessage() for r in caplog.records)
+
+
+async def test_fan_without_shelly_does_not_spin_the_loop(tmp_path, reading_cache):
+    """No command is ever sent, so its reconciliation deadline must still move on."""
+    fan = FanConfig(name="sensors_only")
+    loop = _loop(tmp_path, reading_cache, _ok, fan)
+
+    await _control_fan(loop, fan, NOW, monotonic_now=1000.0, read_sensors=False)
+
+    assert loop.last_command_time["sensors_only"] == 1000.0

@@ -40,6 +40,7 @@ class FanConfig:
     switch_inputs: list[int] = field(default_factory=list)
     humidity_sensor_ips: list[str] = field(default_factory=list)
     schedule: ScheduleConfig | None = None
+    min_run_minutes: int = 0  # an automatic start keeps at least LOW this long (0 = off)
 
 
 @dataclass(frozen=True)
@@ -101,6 +102,7 @@ def load_config(path: Path) -> Config:
                 switch_inputs=fan_data.get("switch_inputs", []),
                 humidity_sensor_ips=fan_data.get("humidity_sensor_ips", []),
                 schedule=ScheduleConfig(**sched_raw) if sched_raw else None,
+                min_run_minutes=fan_data.get("min_run_minutes", 0),
             )
         )
 
@@ -127,7 +129,7 @@ def load_config(path: Path) -> Config:
     if not reading_cache_path.is_absolute():
         reading_cache_path = path.parent / reading_cache_path
 
-    return Config(
+    config = Config(
         poll_interval_seconds=raw.get("poll_interval_seconds", 30),
         reconciliation_interval_seconds=raw.get("reconciliation_interval_seconds", 60),
         manual_override_minutes=raw.get("manual_override_minutes", 15),
@@ -141,3 +143,49 @@ def load_config(path: Path) -> Config:
         humidity_stale_minutes=raw.get("humidity_stale_minutes", 120),
         frozen_stale_seconds=raw.get("frozen_stale_seconds", 1800),
     )
+    _validate(config)
+    return config
+
+
+# The Shelly stops a cover command after this long; reconciliation must beat it.
+_SHELLY_AUTO_STOP_SECONDS = 300
+_SPEEDS = ("off", "low", "high")
+
+
+def _validate(config: Config) -> None:
+    """Refuse values that would misbehave quietly, before any device is touched."""
+    problems = []
+    if config.poll_interval_seconds <= 0:
+        problems.append("poll_interval_seconds must be positive")
+    if not 0 < config.reconciliation_interval_seconds < _SHELLY_AUTO_STOP_SECONDS:
+        problems.append(
+            f"reconciliation_interval_seconds must be between 0 and {_SHELLY_AUTO_STOP_SECONDS}"
+            " (the Shelly auto-stops a cover command after that)"
+        )
+    t = config.thresholds
+    if t.co2_low >= t.co2_high:
+        problems.append("thresholds: co2_low must be below co2_high")
+    if t.humidity_low >= t.humidity_high:
+        problems.append("thresholds: humidity_low must be below humidity_high")
+    if t.co2_hysteresis < 0 or t.humidity_hysteresis < 0:
+        problems.append("thresholds: hysteresis must not be negative")
+    for fan in config.fans:
+        if not set(fan.switch_inputs) <= {0, 1}:
+            problems.append(f"fans.{fan.name}: switch_inputs must be 0 and/or 1")
+        if fan.min_run_minutes < 0:
+            problems.append(f"fans.{fan.name}: min_run_minutes must not be negative")
+        s = fan.schedule
+        if s is None:
+            continue
+        if not (0 <= s.start_hour <= 23 and 0 <= s.end_hour <= 23):
+            problems.append(f"fans.{fan.name}.schedule: hours must be 0-23")
+        if s.start_hour == s.end_hour:
+            problems.append(f"fans.{fan.name}.schedule: an equal start and end is an empty window")
+        if not 0 <= s.run_minutes <= 60:
+            problems.append(f"fans.{fan.name}.schedule: run_minutes must be 0-60")
+        if s.speed not in _SPEEDS:
+            problems.append(f"fans.{fan.name}.schedule: speed must be one of {_SPEEDS}")
+        if s.max_speed not in ("", *_SPEEDS):
+            problems.append(f"fans.{fan.name}.schedule: max_speed must be one of {_SPEEDS}")
+    if problems:
+        raise ValueError("Invalid config: " + "; ".join(problems))

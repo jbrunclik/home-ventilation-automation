@@ -22,3 +22,8 @@ class FanState:
     current_speed: FanSpeed = FanSpeed.OFF
     override_until: datetime | None = None
     previous_switch_states: dict[int, bool] | None = None
+    # When automatic demand (sensors or schedule) last started the fan from OFF
+    auto_run_since: datetime | None = None
+    # Why the fan runs at current_speed: switch, override, humidity, co2, schedule,
+    # min_run or idle
+    reason: str = ""

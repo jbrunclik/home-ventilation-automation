@@ -66,6 +66,7 @@ class SensorCache:
             )
         # Unreadable, not JSON, wrong shape, or a bad timestamp: start fresh.
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            self._readings = {}
             logger.warning("Failed to load sensor cache from %s, starting fresh", self._path)
 
     def _save(self) -> None:

@@ -291,3 +291,29 @@ def test_updated_at_alias_kept_for_v1_consumers(tmp_path):
     )
 
     assert data["updated_at"] == data["written_at"]
+
+
+def test_fan_reason_is_reported(tmp_path):
+    fan_cfg = _make_fan_config()
+    fan_states = {"shower": FanState(current_speed=FanSpeed.LOW, reason="min_run")}
+    sensor_cache, reading_cache = _caches(tmp_path)
+
+    status = _write(tmp_path, [fan_cfg], fan_states, {}, sensor_cache, reading_cache, NOW)
+
+    assert status["fans"][0]["reason"] == "min_run"
+
+
+def test_frozen_co2_is_stale_even_while_temperature_moves(tmp_path):
+    """Fan control drops this CO2; the dashboard must not call the sensor healthy."""
+    sensor = _make_sensor()
+    fan_cfg = _make_fan_config(co2_sensors=[sensor])
+    sensor_cache, reading_cache = _caches(tmp_path)
+    t = NOW
+    while t <= NOW + timedelta(seconds=FROZEN_AFTER + 30):
+        reading_cache.observe(sensor.device_id, _reading(co2=1500, temperature=t.minute / 10), t)
+        t += timedelta(seconds=30)
+    last = t - timedelta(seconds=30)
+
+    status = _write(tmp_path, [fan_cfg], {}, {"shower": []}, sensor_cache, reading_cache, last)
+
+    assert status["sensors"][0]["stale"] is True

@@ -6,15 +6,19 @@ the motor-burnout warning in CLAUDE.md.
 """
 
 import json
+import logging
 
 import httpx
 import pytest
 
 from home_ventilation.models import FanSpeed
 from home_ventilation.shelly import (
+    _configure_webhooks,
     _harden,
+    configure_humidity_sensor,
+    configure_shelly_device,
     get_cover_status,
-    get_switch_inputs,
+    read_switch_inputs,
     refresh_fan_speed,
     set_fan_speed,
 )
@@ -171,35 +175,20 @@ class TestGetCoverStatus:
             assert await get_cover_status(client, HOST) == FanSpeed.OFF
 
 
-class TestGetSwitchInputs:
-    async def test_reads_both_inputs(self):
-        def handler(request):
-            input_id = request.url.params["id"]
-            return httpx.Response(200, json={"state": input_id == "0"})
-
-        client, calls = _client(handler)
+class TestReadSwitchInputs:
+    async def test_reads_only_the_configured_inputs(self):
+        client, calls = _client(lambda r: httpx.Response(200, json={"state": True}))
         async with client:
-            result = await get_switch_inputs(client, HOST)
+            assert await read_switch_inputs(client, HOST, [1]) == {1: True}
 
-        assert result == {0: True, 1: False}
-        assert len(calls) == 2
+        assert [c.url.params["id"] for c in calls] == ["1"]
 
-    async def test_one_failing_input_does_not_lose_the_other(self):
-        def handler(request):
-            if request.url.params["id"] == "0":
-                return httpx.Response(500)
-            return httpx.Response(200, json={"state": True})
-
-        client, _ = _client(handler)
-        async with client:
-            result = await get_switch_inputs(client, HOST)
-
-        assert result == {1: True}
-
-    async def test_all_failing_yields_empty(self):
+    async def test_failure_propagates(self):
+        """Unknown is not OFF: the caller keeps the state it had."""
         client, _ = _client(lambda r: httpx.Response(500))
         async with client:
-            assert await get_switch_inputs(client, HOST) == {}
+            with pytest.raises(httpx.HTTPError):
+                await read_switch_inputs(client, HOST, [0])
 
 
 def _device(config, restart_required=False):
@@ -292,3 +281,117 @@ class TestFailureLogging:
                 await command(client, HOST, FanSpeed.LOW)
 
         assert caplog.records == []
+
+
+def _hooks_handler(hooks, fail_writes=False):
+    """Shelly with the given Webhook.List; records writes, optionally failing them."""
+
+    def handler(request):
+        path = request.url.path
+        if path.endswith("Webhook.List"):
+            return httpx.Response(200, json={"hooks": hooks})
+        if path.endswith(("Shelly.GetDeviceInfo", "Shelly.GetConfig")):
+            return httpx.Response(200, json={})
+        if path.endswith("Humidity.GetConfig"):
+            return httpx.Response(200, json={"report_thr": 1.0})
+        if fail_writes and request.method == "POST":
+            return httpx.Response(500)
+        return httpx.Response(200, json={})
+
+    return handler
+
+
+SWITCH_URL = "http://10.0.0.1:8002/webhook/shelly?input_id=0&state="
+
+
+def _switch_hooks(enable=True):
+    return [
+        {
+            "id": 1,
+            "cid": 0,
+            "event": "input.toggle_on",
+            "urls": [SWITCH_URL + "on"],
+            "enable": enable,
+        },
+        {
+            "id": 2,
+            "cid": 0,
+            "event": "input.toggle_off",
+            "urls": [SWITCH_URL + "off"],
+            "enable": True,
+        },
+    ]
+
+
+class TestConfigureWebhooks:
+    async def test_disabled_webhook_is_re_enabled(self):
+        """A disabled hook with the right URL used to count as configured."""
+        client, calls = _client(_hooks_handler(_switch_hooks(enable=False)))
+        async with client:
+            await _configure_webhooks(client, HOST, [0], "10.0.0.1", 8002)
+
+        updates = [json.loads(c.content) for c in calls if c.url.path.endswith("Webhook.Update")]
+        assert updates == [{"id": 1, "enable": True, "urls": [SWITCH_URL + "on"]}]
+
+    async def test_configured_webhooks_are_left_alone(self):
+        client, calls = _client(_hooks_handler(_switch_hooks()))
+        async with client:
+            await _configure_webhooks(client, HOST, [0], "10.0.0.1", 8002)
+
+        assert [c for c in calls if c.method == "POST"] == []
+
+    async def test_failed_write_is_not_reported_as_done(self, caplog):
+        client, _ = _client(_hooks_handler([], fail_writes=True))
+        async with client:
+            with caplog.at_level(logging.INFO), pytest.raises(httpx.HTTPError):
+                await _configure_webhooks(client, HOST, [0], "10.0.0.1", 8002)
+
+        assert not any("Created webhook" in r.getMessage() for r in caplog.records)
+
+
+HUM_URL = "http://10.0.0.1:8002/webhook/shelly?hum=${ev.rh}"
+
+
+class TestConfigureHumiditySensor:
+    async def test_disabled_humidity_webhook_is_re_enabled(self):
+        hooks = [
+            {"id": 3, "cid": 0, "event": "humidity.change", "urls": [HUM_URL], "enable": False}
+        ]
+        client, calls = _client(_hooks_handler(hooks))
+        async with client:
+            await configure_humidity_sensor(client, "10.0.0.50", "10.0.0.1", 8002)
+
+        updates = [json.loads(c.content) for c in calls if c.url.path.endswith("Webhook.Update")]
+        assert updates == [{"id": 3, "enable": True, "urls": [HUM_URL]}]
+
+    async def test_failed_write_is_logged_as_failure(self, caplog):
+        client, _ = _client(_hooks_handler([], fail_writes=True))
+        async with client:
+            with caplog.at_level(logging.INFO, logger="home_ventilation.shelly"):
+                await configure_humidity_sensor(client, "10.0.0.50", "10.0.0.1", 8002)
+
+        messages = [r.getMessage() for r in caplog.records]
+        assert not any("Created humidity webhook" in m for m in messages)
+        assert any("Failed to configure H&T sensor" in m for m in messages)
+
+
+async def test_failed_hardening_does_not_skip_the_motor_setup():
+    """Cloud/BLE settings are optional; detached + locked inputs and webhooks are not."""
+
+    def handler(request):
+        path = request.url.path
+        if path.endswith("Shelly.GetConfig"):
+            return httpx.Response(500)
+        if path.endswith("Input.GetConfig"):
+            return httpx.Response(200, json={"type": "switch"})
+        if path.endswith("Webhook.List"):
+            return httpx.Response(200, json={"hooks": []})
+        return httpx.Response(200, json={})
+
+    client, calls = _client(handler)
+    async with client:
+        await configure_shelly_device(client, HOST, [0], "10.0.0.1", 8002)
+
+    paths = [c.url.path for c in calls]
+    assert any(p.endswith("Cover.SetConfig") for p in paths)
+    assert any(p.endswith("Webhook.Create") for p in paths)

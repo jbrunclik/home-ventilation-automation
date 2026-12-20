@@ -30,6 +30,24 @@ def _apply_max_speed(speed: FanSpeed, schedule: ScheduleConfig | None, now: date
     return speed
 
 
+_RANK = {FanSpeed.OFF: 0, FanSpeed.LOW: 1, FanSpeed.HIGH: 2}
+
+
+def _threshold_demand(
+    value: float, low: float, high: float, hysteresis: float, current_speed: FanSpeed
+) -> FanSpeed:
+    """Map a reading to a speed. The turn-off side of each threshold drops by the
+    hysteresis while the fan is already at/above that speed, so a reading hovering
+    at a boundary does not toggle the fan."""
+    eff_high = high - hysteresis if current_speed == FanSpeed.HIGH else high
+    eff_low = low - hysteresis if current_speed in (FanSpeed.LOW, FanSpeed.HIGH) else low
+    if value > eff_high:
+        return FanSpeed.HIGH
+    if value >= eff_low:
+        return FanSpeed.LOW
+    return FanSpeed.OFF
+
+
 def decide_speed(
     co2_values: list[int | None],
     humidity_values: list[float | None],
@@ -39,27 +57,35 @@ def decide_speed(
     override_minutes: int,
     now: datetime,
     schedule: ScheduleConfig | None = None,
+    min_run_minutes: int = 0,
 ) -> tuple[FanSpeed, FanState]:
     """Decide fan speed based on sensor readings and switch state.
 
     Priority (highest to lowest):
     1a. Any switch currently ON -> HIGH
     1b. Switch released -> HIGH for override_minutes cooldown
-    2. Humidity thresholds
-    3. CO2 thresholds
-    4. Time-based schedule
+    2.  Sensors: the stronger of the humidity and CO2 demands (capped by the
+        schedule's max_speed inside its window)
+    3.  Time-based schedule run (a floor under the sensor demand)
+    4.  Minimum run: an automatic start keeps at least LOW for min_run_minutes
     """
     override_until = current_state.override_until
     new_switch_states = dict(switch_states)
+    auto_run_since = current_state.auto_run_since
+
+    def _result(speed: FanSpeed, reason: str, since: datetime | None) -> tuple[FanSpeed, FanState]:
+        return speed, FanState(
+            current_speed=speed,
+            override_until=override_until,
+            previous_switch_states=new_switch_states,
+            auto_run_since=since,
+            reason=reason,
+        )
 
     # 1a. Any switch currently ON → HIGH (no timer needed)
-    any_switch_on = any(switch_states.values()) if switch_states else False
-    if any_switch_on:
-        return FanSpeed.HIGH, FanState(
-            current_speed=FanSpeed.HIGH,
-            override_until=None,
-            previous_switch_states=new_switch_states,
-        )
+    if switch_states and any(switch_states.values()):
+        override_until = None
+        return _result(FanSpeed.HIGH, "switch", auto_run_since)
 
     # 1b. Detect switch release (falling edge) → start cooldown timer
     prev = current_state.previous_switch_states
@@ -70,77 +96,56 @@ def decide_speed(
                 break
 
     if override_until and now < override_until:
-        return FanSpeed.HIGH, FanState(
-            current_speed=FanSpeed.HIGH,
-            override_until=override_until,
-            previous_switch_states=new_switch_states,
-        )
+        return _result(FanSpeed.HIGH, "override", auto_run_since)
 
     # Clear expired override
     override_until = None
-
-    # 2. Humidity check (max of all sensors)
-    #    Hysteresis: lower thresholds when fan is already at/above the guarded speed
     current_speed = current_state.current_speed
+
+    # 2. Sensors (max of each kind); the stronger demand wins, humidity on a tie
     valid_humidity = [h for h in humidity_values if h is not None]
-    if valid_humidity:
-        max_humidity = max(valid_humidity)
-        eff_humidity_high = thresholds.humidity_high
-        eff_humidity_low = thresholds.humidity_low
-        if current_speed == FanSpeed.HIGH:
-            eff_humidity_high -= thresholds.humidity_hysteresis
-        if current_speed in (FanSpeed.LOW, FanSpeed.HIGH):
-            eff_humidity_low -= thresholds.humidity_hysteresis
-        if max_humidity > eff_humidity_high:
-            speed = FanSpeed.HIGH
-        elif max_humidity >= eff_humidity_low:
-            speed = FanSpeed.LOW
-        else:
-            speed = None
-        if speed is not None:
-            speed = _apply_max_speed(speed, schedule, now)
-            return speed, FanState(
-                current_speed=speed,
-                override_until=override_until,
-                previous_switch_states=new_switch_states,
-            )
-
-    # 3. CO2 check (max of all sensors)
-    #    Hysteresis: lower thresholds when fan is already at/above the guarded speed
     valid_co2 = [c for c in co2_values if c is not None]
-    if valid_co2:
-        max_co2 = max(valid_co2)
-        eff_co2_high = thresholds.co2_high
-        eff_co2_low = thresholds.co2_low
-        if current_speed == FanSpeed.HIGH:
-            eff_co2_high -= thresholds.co2_hysteresis
-        if current_speed in (FanSpeed.LOW, FanSpeed.HIGH):
-            eff_co2_low -= thresholds.co2_hysteresis
-        if max_co2 > eff_co2_high:
-            speed = FanSpeed.HIGH
-        elif max_co2 >= eff_co2_low:
-            speed = FanSpeed.LOW
-        else:
-            speed = None
-        if speed is not None:
-            speed = _apply_max_speed(speed, schedule, now)
-            return speed, FanState(
-                current_speed=speed,
-                override_until=override_until,
-                previous_switch_states=new_switch_states,
-            )
-
-    # 4. Time-based schedule
-    if schedule and _is_schedule_active(schedule, now):
-        speed = FanSpeed(schedule.speed)
-        return speed, FanState(
-            current_speed=speed,
-            override_until=override_until,
-            previous_switch_states=new_switch_states,
+    humidity_demand = FanSpeed.OFF
+    if valid_humidity:
+        humidity_demand = _threshold_demand(
+            max(valid_humidity),
+            thresholds.humidity_low,
+            thresholds.humidity_high,
+            thresholds.humidity_hysteresis,
+            current_speed,
         )
+    co2_demand = FanSpeed.OFF
+    if valid_co2:
+        co2_demand = _threshold_demand(
+            max(valid_co2),
+            thresholds.co2_low,
+            thresholds.co2_high,
+            thresholds.co2_hysteresis,
+            current_speed,
+        )
+    if _RANK[co2_demand] > _RANK[humidity_demand]:
+        speed, reason = co2_demand, "co2"
+    else:
+        speed, reason = humidity_demand, "humidity"
+    speed = _apply_max_speed(speed, schedule, now)
 
-    return FanSpeed.OFF, FanState(
-        current_speed=FanSpeed.OFF,
-        override_until=override_until,
-        previous_switch_states=new_switch_states,
-    )
+    # 3. Time-based schedule run: a floor, never lowers the sensor demand
+    if schedule and _is_schedule_active(schedule, now):
+        scheduled = FanSpeed(schedule.speed)
+        if _RANK[scheduled] > _RANK[speed]:
+            speed, reason = scheduled, "schedule"
+
+    # 4. Minimum run: hold LOW until an automatic start has run min_run_minutes
+    if (
+        speed == FanSpeed.OFF
+        and current_speed != FanSpeed.OFF
+        and auto_run_since is not None
+        and now < auto_run_since + timedelta(minutes=min_run_minutes)
+    ):
+        return _result(FanSpeed.LOW, "min_run", auto_run_since)
+
+    if speed == FanSpeed.OFF:
+        return _result(FanSpeed.OFF, "idle", None)
+    if current_speed == FanSpeed.OFF:
+        auto_run_since = now  # an automatic start
+    return _result(speed, reason, auto_run_since)

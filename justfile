@@ -29,7 +29,8 @@ deploy:
     mkdir -p ~/.config/systemd/user
     sed 's|@REPO_DIR@|{{ justfile_directory() }}|g' systemd/home-ventilation.service > ~/.config/systemd/user/home-ventilation.service
     systemctl --user daemon-reload
-    systemctl --user enable --now home-ventilation
+    systemctl --user enable home-ventilation
+    systemctl --user restart home-ventilation  # `enable --now` would leave old code running
 
 # Follow journald logs
 logs:
@@ -66,7 +67,9 @@ firmware-monitor:
 
 # Generate firmware config from config.toml (optionally for one fan)
 firmware-config *fan:
-    uv run python firmware/scripts/toml2json.py config.toml {{ fan }} > firmware/data/config.json
+    # Via a temp file: a failed run (e.g. a fan with several CO2 sensors) keeps the old config
+    uv run python firmware/scripts/toml2json.py config.toml {{ fan }} > firmware/data/config.json.tmp || { rm -f firmware/data/config.json.tmp; exit 1; }
+    mv firmware/data/config.json.tmp firmware/data/config.json
     @echo "Written firmware/data/config.json — edit wifi_ssid/wifi_password before uploading"
 
 # Upload LittleFS filesystem (config) to M5Stack

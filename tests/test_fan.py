@@ -1,5 +1,7 @@
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
 from home_ventilation.config import ScheduleConfig
 from home_ventilation.fan import decide_speed
 from home_ventilation.models import FanSpeed, FanState
@@ -775,3 +777,134 @@ def test_schedule_with_cap_periodic_still_works():
         schedule=SCHEDULE_WITH_CAP,
     )
     assert speed == FanSpeed.LOW
+
+
+# --- Humidity and CO2 combine: the stronger demand wins ---
+
+
+def _decide(co2=None, humidity=None, state=None, now=NOW, schedule=None, min_run=0, switches=None):
+    return decide_speed(
+        co2_values=[co2] if co2 is not None else [],
+        humidity_values=[humidity] if humidity is not None else [],
+        switch_states=switches if switches is not None else {0: False},
+        current_state=state or _state(),
+        thresholds=DEFAULT_THRESHOLDS,
+        override_minutes=OVERRIDE_MINUTES,
+        now=now,
+        schedule=schedule,
+        min_run_minutes=min_run,
+    )
+
+
+def test_high_co2_is_not_held_back_by_moderate_humidity():
+    """61 % humidity used to return LOW before CO2 at 1500 ppm was even looked at."""
+    speed, state = _decide(co2=1500, humidity=61.0)
+    assert speed == FanSpeed.HIGH
+    assert state.reason == "co2"
+
+
+def test_high_humidity_still_beats_moderate_co2():
+    speed, state = _decide(co2=900, humidity=75.0)
+    assert speed == FanSpeed.HIGH
+    assert state.reason == "humidity"
+
+
+def test_night_cap_still_applies_to_the_combined_demand():
+    night = datetime(2026, 1, 15, 23, 0, tzinfo=UTC)
+    speed, _ = _decide(co2=1500, humidity=61.0, now=night, schedule=SCHEDULE_CAP_ONLY)
+    assert speed == FanSpeed.LOW
+
+
+# --- Minimum run time: an automatic start runs at least min_run_minutes ---
+
+MIN_RUN = 15
+
+
+def test_automatic_start_records_when_it_started():
+    speed, state = _decide(co2=805, min_run=MIN_RUN)
+    assert speed == FanSpeed.LOW
+    assert state.auto_run_since == NOW
+
+
+def test_auto_run_start_is_not_reset_while_running():
+    started = NOW - timedelta(minutes=5)
+    _, state = _decide(
+        co2=805, state=FanState(FanSpeed.LOW, auto_run_since=started), min_run=MIN_RUN
+    )
+    assert state.auto_run_since == started
+
+
+def test_minimum_run_holds_low_after_co2_drops():
+    """The night short-cycling: 803 -> 745 ppm four minutes later turned it off."""
+    started = NOW - timedelta(minutes=4)
+    speed, state = _decide(
+        co2=745, state=FanState(FanSpeed.LOW, auto_run_since=started), min_run=MIN_RUN
+    )
+    assert speed == FanSpeed.LOW
+    assert state.reason == "min_run"
+    assert state.auto_run_since == started
+
+
+def test_minimum_run_ends_on_time():
+    started = NOW - timedelta(minutes=MIN_RUN)
+    speed, state = _decide(
+        co2=745, state=FanState(FanSpeed.LOW, auto_run_since=started), min_run=MIN_RUN
+    )
+    assert speed == FanSpeed.OFF
+    assert state.auto_run_since is None
+
+
+def test_minimum_run_disabled_by_default():
+    started = NOW - timedelta(minutes=1)
+    speed, _ = _decide(co2=745, state=FanState(FanSpeed.LOW, auto_run_since=started))
+    assert speed == FanSpeed.OFF
+
+
+def test_minimum_run_steps_high_down_to_low_not_off():
+    started = NOW - timedelta(minutes=2)
+    speed, _ = _decide(
+        co2=500, state=FanState(FanSpeed.HIGH, auto_run_since=started), min_run=MIN_RUN
+    )
+    assert speed == FanSpeed.LOW
+
+
+def test_minimum_run_does_not_extend_a_manual_run():
+    """After a wall-switch cooldown ends the fan has already run; no extra minutes."""
+    expired = NOW - timedelta(seconds=1)
+    speed, _ = _decide(
+        co2=500, state=_state(FanSpeed.HIGH, override_until=expired), min_run=MIN_RUN
+    )
+    assert speed == FanSpeed.OFF
+
+
+def test_manual_run_keeps_an_automatic_start_time():
+    started = NOW - timedelta(minutes=3)
+    _, state = _decide(
+        co2=900,
+        state=FanState(FanSpeed.LOW, auto_run_since=started, previous_switch_states={0: False}),
+        switches={0: True},
+        min_run=MIN_RUN,
+    )
+    assert state.auto_run_since == started
+
+
+# --- Reason: why the fan runs at this speed ---
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "reason"),
+    [
+        ({"co2": 500}, "idle"),
+        ({"co2": 900}, "co2"),
+        ({"humidity": 65.0}, "humidity"),
+        ({"switches": {0: True}}, "switch"),
+        ({"state": _state(override_until=NOW + timedelta(minutes=5))}, "override"),
+        (
+            {"now": datetime(2026, 1, 15, 23, 5, tzinfo=UTC), "schedule": SCHEDULE},
+            "schedule",
+        ),
+    ],
+)
+def test_reason(kwargs, reason):
+    _, state = _decide(**kwargs)
+    assert state.reason == reason
