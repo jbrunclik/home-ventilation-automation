@@ -57,3 +57,17 @@ def test_zero_sentinel_detection():
     assert _has_zero_sentinel({"18": 0, "19": 0}) is True
     assert _has_zero_sentinel({"18": 0, "19": 45}) is False
     assert _has_zero_sentinel({"2": 800}) is False
+
+
+def test_unreachable_sensor_fails_fast():
+    """tinytuya's default 5 attempts x 5 s delay held every control cycle ~35 s per dead sensor
+    (wall switches included). The reading cache bridges a missed poll, so one try is enough."""
+    import time
+
+    from home_ventilation.tuya import _poll_sensor_sync
+
+    start = time.monotonic()
+    reading = _poll_sensor_sync("dev1", "127.0.0.1", "0123456789abcdef")  # nothing on 6668
+
+    assert reading is None
+    assert time.monotonic() - start < 3

@@ -24,7 +24,17 @@ _zero_sentinel_state: dict[str, bool] = {}
 
 
 def _connect(device_id: str, ip: str, local_key: str) -> tinytuya.Device:
-    d = tinytuya.Device(device_id, ip, local_key, version=PROTOCOL_VERSION)
+    # One connection attempt: tinytuya's default (5 tries, 5 s apart) held every control
+    # cycle ~35 s per dead sensor. The next poll is the retry; the cache bridges the gap.
+    d = tinytuya.Device(
+        device_id,
+        ip,
+        local_key,
+        version=PROTOCOL_VERSION,
+        connection_timeout=SOCKET_TIMEOUT,
+        connection_retry_limit=1,
+        connection_retry_delay=0,
+    )
     d.set_socketTimeout(SOCKET_TIMEOUT)
     return d
 
